@@ -1,6 +1,7 @@
 import pkg from 'pg';
 const { Pool } = pkg;
 import dotenv from 'dotenv';
+import { pgSslOption } from './pgSsl.js';
 
 dotenv.config();
 
@@ -9,7 +10,8 @@ dotenv.config();
 const pool = process.env.DATABASE_URL
   ? new Pool({
       connectionString: process.env.DATABASE_URL,
-      ssl: { rejectUnauthorized: false },
+      // Neon: TLS (unchanged). Dell container: DATABASE_SSL=disable -- see config/pgSsl.js
+      ssl: pgSslOption(process.env.DATABASE_URL),
       max: 3,                    // never hold more than 3 connections
       idleTimeoutMillis: 10000,  // release idle connections after 10s
       connectionTimeoutMillis: 5000, // fail fast if no connection available

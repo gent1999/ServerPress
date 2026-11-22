@@ -7,11 +7,19 @@ import leadsRoutes from "./routes/leads.js";
 import analyticsRoutes from "./routes/analytics.js";
 import searchConsoleRoutes from "./routes/searchConsole.js";
 import authMiddleware from "./middleware/auth.js";
+import { trustProxySetting } from "./config/trustProxy.js";
+import { createHealthHandler } from "./routes/health.js";
+import pool from "./config/db.js";
 
 dotenv.config();
 
 const app = express();
 const PORT = process.env.PORT || 5100;
+
+// Behind Caddy on the Dell, TRUST_PROXY (gateway IP or 1) makes req.ip the real visitor for
+// the contact/login rate limits. Unset on Vercel = unchanged. See config/trustProxy.js
+const trustProxy = trustProxySetting();
+if (trustProxy !== null) app.set('trust proxy', trustProxy);
 
 // ── CORS ─────────────────────────────────────────────────────────────────────
 // Only our own frontends are allowed to call this API from a browser.
@@ -32,7 +40,8 @@ app.use((req, res, next) => {
     res.setHeader('Access-Control-Allow-Origin', origin);
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,OPTIONS');
+    // DELETE: the admin panel removes leads with DELETE /api/leads/:id (was blocked by the browser)
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
     res.setHeader('Access-Control-Max-Age', '86400');
     res.setHeader('Cache-Control', 'no-store');
@@ -62,6 +71,16 @@ const loginLimiter = rateLimit({
   legacyHeaders: false,
   message: { message: 'Too many login attempts, please try again later.' },
 });
+
+// Read-only health check (container healthcheck / cutover probes), own per-IP limit.
+const healthLimiter = rateLimit({
+  windowMs: 60 * 1000,
+  max: 30,
+  standardHeaders: true,
+  legacyHeaders: false,
+  message: { message: 'Too many requests.' },
+});
+app.get('/api/health', healthLimiter, createHealthHandler({ db: pool }));
 
 app.use(express.json());
 

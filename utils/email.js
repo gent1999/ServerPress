@@ -19,6 +19,12 @@ const createTransporter = () => {
  */
 export async function sendContactNotification({ name, email, service, message }) {
   if (!process.env.EMAIL_USER || !process.env.EMAIL_PASSWORD || !process.env.OWNER_EMAIL) return;
+  // EMAIL_DRY_RUN=1 (Dell rehearsal/tests): build nothing, send nothing -- log that a notification
+  // WOULD have been sent (no message content in the log).
+  if (process.env.EMAIL_DRY_RUN === '1') {
+    console.log('📭 EMAIL_DRY_RUN: contact notification not sent (would go to the owner inbox)');
+    return;
+  }
   try {
     await createTransporter().sendMail({
       from: process.env.EMAIL_USER,
