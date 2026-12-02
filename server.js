@@ -6,6 +6,7 @@ import authRoutes from "./routes/auth.js";
 import leadsRoutes from "./routes/leads.js";
 import analyticsRoutes from "./routes/analytics.js";
 import searchConsoleRoutes from "./routes/searchConsole.js";
+import blogRoutes from "./routes/blog.js";
 import authMiddleware from "./middleware/auth.js";
 import { trustProxySetting } from "./config/trustProxy.js";
 import { createHealthHandler } from "./routes/health.js";
@@ -41,7 +42,8 @@ app.use((req, res, next) => {
     res.setHeader('Vary', 'Origin');
     res.setHeader('Access-Control-Allow-Credentials', 'true');
     // DELETE: the admin panel removes leads with DELETE /api/leads/:id (was blocked by the browser)
-    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,DELETE,OPTIONS');
+    // PUT: the blog editor saves posts with PUT /api/blog/admin/posts/:id
+    res.setHeader('Access-Control-Allow-Methods', 'GET,POST,PUT,DELETE,OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type,Authorization');
     res.setHeader('Access-Control-Max-Age', '86400');
     res.setHeader('Cache-Control', 'no-store');
@@ -82,7 +84,8 @@ const healthLimiter = rateLimit({
 });
 app.get('/api/health', healthLimiter, createHealthHandler({ db: pool }));
 
-app.use(express.json());
+// 256kb = the edge's client_max_body_size; long blog posts need more than the 100kb default.
+app.use(express.json({ limit: "256kb" }));
 
 app.get("/", (req, res) => {
   res.send("ServerPress is running 🚀");
@@ -101,6 +104,7 @@ app.use("/api/auth", (req, res, next) => {
 app.use("/api/leads", leadsRoutes);
 app.use("/api/analytics", analyticsRoutes);
 app.use("/api/search-console", searchConsoleRoutes);
+app.use("/api/blog", blogRoutes);
 
 app.listen(PORT, () => {
   console.log(`✅ ServerPress listening on port ${PORT}`);
