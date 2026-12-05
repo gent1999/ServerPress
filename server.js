@@ -7,6 +7,7 @@ import leadsRoutes from "./routes/leads.js";
 import analyticsRoutes from "./routes/analytics.js";
 import searchConsoleRoutes from "./routes/searchConsole.js";
 import blogRoutes from "./routes/blog.js";
+import financeRoutes from "./routes/finance.js";
 import authMiddleware from "./middleware/auth.js";
 import { trustProxySetting } from "./config/trustProxy.js";
 import { createHealthHandler } from "./routes/health.js";
@@ -105,6 +106,7 @@ app.use("/api/leads", leadsRoutes);
 app.use("/api/analytics", analyticsRoutes);
 app.use("/api/search-console", searchConsoleRoutes);
 app.use("/api/blog", blogRoutes);
+app.use("/api/finance", financeRoutes);
 
 app.listen(PORT, () => {
   console.log(`✅ ServerPress listening on port ${PORT}`);
