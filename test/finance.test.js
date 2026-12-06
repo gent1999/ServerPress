@@ -343,7 +343,8 @@ describe('finance routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'T
     assert.equal((await req('/api/finance/links')).status, 401);
     assert.equal((await req('/api/finance/sync', { method: 'POST' })).status, 401);
     const l = await json('/api/finance/links');
-    assert.deepEqual(l.body.businesses.map((b) => b.key), ['pluggpress', 'cry808', 'artistheat']);
+    assert.deepEqual(l.body.businesses.map((b) => b.key), ['pluggpress', 'cry808', 'artistheat', '2koveralls']);
+    assert.equal(l.body.links.find((x) => x.key === '2koveralls').configured, false);
     const ah = l.body.links.find((x) => x.key === 'artistheat');
     assert.equal(ah.configured, false, 'ArtistHeat not configured in this run -> never fetched');
     assert.equal(ah.lastAttemptAt, null);
