@@ -16,15 +16,15 @@ import { BUSINESSES, HOME_BUSINESS, createFinanceSync } from '../utils/financeSy
 //   GET|POST /api/finance/payouts, DELETE /api/finance/payouts/:id
 //   GET|POST /api/finance/expenses, PUT|DELETE /api/finance/expenses/:id
 //
-//   GET  /api/finance/links                   linked hubs (Cry808) + last sync
+//   GET  /api/finance/links                   linked hubs (Cry808, ArtistHeat) + last sync
 //   POST /api/finance/sync                    sync linked hubs now
 //
 // Tables are created on first use (like blog_posts). Starter sources are added
 // only when the sources table is first created, so deleting them is permanent.
 //
-// PluggPress is the parent business: rows from linked hubs (Cry808) are copied
-// in by utils/financeSync.js with `business` = 'cry808'. They count in every
-// total, can be filtered with ?business=pluggpress|cry808, and are read-only
+// PluggPress is the parent business: rows from linked hubs (Cry808, ArtistHeat) are copied
+// in by utils/financeSync.js with `business` = 'cry808' / 'artistheat'. They count
+// in every total, can be filtered with ?business=pluggpress|cry808|artistheat, and are read-only
 // here (409) -- they are changed on the site they came from.
 
 const router = express.Router();
@@ -313,7 +313,7 @@ async function assertHomeSource(sourceId) {
   }
 }
 
-// Linked hubs (Cry808): background sync + on demand. Started by server.js.
+// Linked hubs (Cry808, ArtistHeat): background sync + on demand. Started by server.js.
 export const financeSync = createFinanceSync({ db: pool, prepare: () => ensureFinanceTables() });
 
 // ── Summary ───────────────────────────────────────────────────────────────────

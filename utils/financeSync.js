@@ -1,7 +1,7 @@
 // Linked finance hubs -> the PluggPress finance hub.
 //
 // PluggPress is the parent business: everything entered in a linked site's own
-// finance hub (Cry808 today, ArtistHeat later) is copied into PluggPress's
+// finance hub (Cry808, ArtistHeat) is copied into PluggPress's
 // finance tables, tagged with `business` = that site's key and `external_id` =
 // the row's id over there. Copies are read-only here (routes/finance.js refuses
 // to edit or delete them); edits and deletes on the linked site flow through on
@@ -17,12 +17,14 @@
 export const BUSINESSES = Object.freeze({
   pluggpress: 'PluggPress',
   cry808: 'Cry808',
+  artistheat: 'ArtistHeat',
 });
 export const HOME_BUSINESS = 'pluggpress';
 
-// To link another site later (e.g. ArtistHeat), add it to BUSINESSES and here.
+// To link another site, add it to BUSINESSES and here (and to the admin site's lib/finance.js).
 export const LINKS = Object.freeze([
   Object.freeze({ key: 'cry808', label: 'Cry808', urlEnv: 'CRY808_FINANCE_FEED_URL', tokenEnv: 'CRY808_FINANCE_FEED_TOKEN' }),
+  Object.freeze({ key: 'artistheat', label: 'ArtistHeat', urlEnv: 'ARTISTHEAT_FINANCE_FEED_URL', tokenEnv: 'ARTISTHEAT_FINANCE_FEED_TOKEN' }),
 ]);
 
 const MAX_FEED_BYTES = 5 * 1024 * 1024;
