@@ -7,7 +7,7 @@ import leadsRoutes from "./routes/leads.js";
 import analyticsRoutes from "./routes/analytics.js";
 import searchConsoleRoutes from "./routes/searchConsole.js";
 import blogRoutes from "./routes/blog.js";
-import financeRoutes from "./routes/finance.js";
+import financeRoutes, { financeSync } from "./routes/finance.js";
 import authMiddleware from "./middleware/auth.js";
 import { trustProxySetting } from "./config/trustProxy.js";
 import { createHealthHandler } from "./routes/health.js";
@@ -110,4 +110,6 @@ app.use("/api/finance", financeRoutes);
 
 app.listen(PORT, () => {
   console.log(`✅ ServerPress listening on port ${PORT}`);
+  // Copies linked finance hubs (Cry808) into the PluggPress hub; no-op unless configured.
+  financeSync.start();
 });

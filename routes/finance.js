@@ -1,6 +1,7 @@
 import express from 'express';
 import pool from '../config/db.js';
 import auth from '../middleware/auth.js';
+import { BUSINESSES, HOME_BUSINESS, createFinanceSync } from '../utils/financeSync.js';
 
 // PluggPress finance hub (admin only): a manual ledger of income, payouts and
 // expenses, plus the revenue sources they come from. Same API shape as the
@@ -15,8 +16,16 @@ import auth from '../middleware/auth.js';
 //   GET|POST /api/finance/payouts, DELETE /api/finance/payouts/:id
 //   GET|POST /api/finance/expenses, PUT|DELETE /api/finance/expenses/:id
 //
+//   GET  /api/finance/links                   linked hubs (Cry808) + last sync
+//   POST /api/finance/sync                    sync linked hubs now
+//
 // Tables are created on first use (like blog_posts). Starter sources are added
 // only when the sources table is first created, so deleting them is permanent.
+//
+// PluggPress is the parent business: rows from linked hubs (Cry808) are copied
+// in by utils/financeSync.js with `business` = 'cry808'. They count in every
+// total, can be filtered with ?business=pluggpress|cry808, and are read-only
+// here (409) -- they are changed on the site they came from.
 
 const router = express.Router();
 router.use(auth);
@@ -95,6 +104,15 @@ export async function ensureFinanceTables(db = pool) {
       CREATE INDEX IF NOT EXISTS finance_entries_source_idx ON finance_entries (source_id);
       CREATE INDEX IF NOT EXISTS finance_expenses_date_idx ON finance_expenses (date);
     `);
+    // Linked businesses (utils/financeSync.js): `business` says whose row it is
+    // ('pluggpress' = entered here; 'cry808' = copied from the Cry808 hub) and
+    // `external_id` is the row's id on that site (NULL for PluggPress's own).
+    for (const t of ['finance_sources', 'finance_entries', 'finance_payouts', 'finance_expenses']) {
+      await client.query(`
+        ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS business VARCHAR(30) NOT NULL DEFAULT '${HOME_BUSINESS}';
+        ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS external_id INTEGER;
+        CREATE UNIQUE INDEX IF NOT EXISTS ${t}_link_uq ON ${t} (business, external_id) WHERE external_id IS NOT NULL;`);
+    }
     if (!existed) {
       await client.query(`
         INSERT INTO finance_sources (name, type, fee_type, fee_value, status, notes) VALUES
@@ -267,9 +285,45 @@ const notFound = (res) => res.status(404).json({ message: 'Not found' });
 // Postgres DATE columns come back as text, so a date never shifts with the server's time zone.
 const DATE_TEXT = (col, as = col) => `to_char(${col}, 'YYYY-MM-DD') AS ${as}`;
 
+// ?business=pluggpress|cry808 narrows a view; missing or 'all' = everything.
+function businessOf(q) {
+  const b = q.business;
+  if (b === undefined || b === '' || b === 'all') return null;
+  if (typeof b !== 'string' || !Object.hasOwn(BUSINESSES, b)) throw new InputError('business is not valid');
+  return b;
+}
+
+const LINKED_TABLES = new Set(['finance_sources', 'finance_entries', 'finance_payouts', 'finance_expenses']);
+// After an UPDATE/DELETE limited to PluggPress's own rows matched nothing:
+// 409 if the row exists but was copied from a linked hub, else 404.
+async function notFoundOrLinked(res, table, id) {
+  if (!LINKED_TABLES.has(table)) return notFound(res);
+  const { rows } = await pool.query(`SELECT business FROM ${table} WHERE id = $1`, [id]);
+  if (!rows.length) return notFound(res);
+  const name = BUSINESSES[rows[0].business] || rows[0].business;
+  return res.status(409).json({ message: `This comes from the ${name} finance hub. Change it there and it updates here automatically.` });
+}
+
+// New PluggPress income/payouts must use a PluggPress source, not a copied one.
+async function assertHomeSource(sourceId) {
+  if (!sourceId) return;
+  const { rows } = await pool.query('SELECT business FROM finance_sources WHERE id = $1', [sourceId]);
+  if (rows.length && rows[0].business !== HOME_BUSINESS) {
+    throw new InputError(`That source belongs to ${BUSINESSES[rows[0].business] || rows[0].business}. Pick a PluggPress source.`);
+  }
+}
+
+// Linked hubs (Cry808): background sync + on demand. Started by server.js.
+export const financeSync = createFinanceSync({ db: pool, prepare: () => ensureFinanceTables() });
+
 // ── Summary ───────────────────────────────────────────────────────────────────
+// Every total includes the linked businesses unless ?business= narrows it.
+// `byBusiness` always breaks the whole picture down per business.
+const IN_BUSINESS = (col = 'business') => `($1::text IS NULL OR ${col} = $1::text)`;
+
 router.get('/summary', handle('summary', async (req, res) => {
-  const [revRow, expRow, payoutProg, renewals] = await Promise.all([
+  const biz = businessOf(req.query);
+  const [revRow, expRow, payoutProg, renewals, perBusiness] = await Promise.all([
     pool.query(`
       SELECT
         COALESCE(SUM(gross_amount),0) AS total_gross,
@@ -279,30 +333,42 @@ router.get('/summary', handle('summary', async (req, res) => {
         COALESCE(SUM(net_amount) FILTER (WHERE date >= date_trunc('month', CURRENT_DATE)),0) AS month_rev,
         COALESCE(SUM(net_amount) FILTER (WHERE date >= date_trunc('month', CURRENT_DATE) - interval '1 month'
                                            AND date <  date_trunc('month', CURRENT_DATE)),0) AS last_month_rev
-      FROM finance_entries WHERE payment_status <> 'cancelled'`),
+      FROM finance_entries WHERE payment_status <> 'cancelled' AND ${IN_BUSINESS()}`, [biz]),
     pool.query(`
       SELECT
         COALESCE(SUM(amount),0) AS total,
         COALESCE(SUM(amount) FILTER (WHERE billing_cycle = 'monthly'),0) AS monthly,
         COALESCE(SUM(amount / 12.0) FILTER (WHERE billing_cycle = 'yearly'),0) AS yearly_monthly
-      FROM finance_expenses`),
+      FROM finance_expenses WHERE ${IN_BUSINESS()}`, [biz]),
     pool.query(`
-      SELECT s.id, s.name, s.payout_threshold,
+      SELECT s.id, s.name, s.business, s.payout_threshold,
         COALESCE(SUM(e.net_amount),0) AS pending_balance
       FROM finance_sources s
       LEFT JOIN finance_entries e
         ON e.source_id = s.id AND e.payout_status = 'not_ready' AND e.payment_status <> 'cancelled'
-      WHERE s.payout_threshold > 0
-      GROUP BY s.id, s.name, s.payout_threshold
-      ORDER BY s.name`),
+      WHERE s.payout_threshold > 0 AND ${IN_BUSINESS('s.business')}
+      GROUP BY s.id, s.name, s.business, s.payout_threshold
+      ORDER BY s.name`, [biz]),
     pool.query(`
-      SELECT id, name, amount, ${DATE_TEXT('renewal_date', 'renewal_date')},
+      SELECT id, name, business, amount, ${DATE_TEXT('renewal_date', 'renewal_date')},
         (renewal_date - CURRENT_DATE) AS days_until
       FROM finance_expenses
-      WHERE renewal_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 90
+      WHERE renewal_date BETWEEN CURRENT_DATE AND CURRENT_DATE + 90 AND ${IN_BUSINESS()}
       ORDER BY renewal_date ASC
-      LIMIT 10`),
+      LIMIT 10`, [biz]),
+    pool.query(`
+      SELECT business, COALESCE(SUM(net),0) AS net, COALESCE(SUM(spent),0) AS spent FROM (
+        SELECT business, net_amount AS net, 0 AS spent FROM finance_entries WHERE payment_status <> 'cancelled'
+        UNION ALL
+        SELECT business, 0, amount FROM finance_expenses
+      ) t GROUP BY business`),
   ]);
+  const byBiz = Object.fromEntries(perBusiness.rows.map((r) => [r.business, r]));
+  const byBusiness = [...new Set([HOME_BUSINESS, ...financeSync.configured(), ...Object.keys(byBiz)])].map((key) => {
+    const net = num(byBiz[key]?.net);
+    const spent = num(byBiz[key]?.spent);
+    return { business: key, label: BUSINESSES[key] || key, netRevenue: net, expenses: spent, profit: net - spent };
+  });
 
   const r = revRow.rows[0];
   const e = expRow.rows[0];
@@ -322,12 +388,15 @@ router.get('/summary', handle('summary', async (req, res) => {
     lastMonthRevenue: num(r.last_month_rev),
     currentMonthProfit: monthRev - monthlyExp,
     monthlyExpenses: monthlyExp,
+    business: biz || 'all',
+    byBusiness,
     payoutProgressBySource: payoutProg.rows.map((p) => {
       const bal = num(p.pending_balance);
       const thr = num(p.payout_threshold);
       return {
         sourceId: p.id,
         sourceName: p.name,
+        business: p.business,
         pendingBalance: bal,
         threshold: thr,
         remaining: Math.max(0, thr - bal),
@@ -336,7 +405,7 @@ router.get('/summary', handle('summary', async (req, res) => {
       };
     }),
     upcomingRenewals: renewals.rows.map((x) => ({
-      id: x.id, name: x.name, amount: num(x.amount), renewalDate: x.renewal_date, daysUntil: x.days_until,
+      id: x.id, name: x.name, business: x.business, amount: num(x.amount), renewalDate: x.renewal_date, daysUntil: x.days_until,
     })),
   });
 }));
@@ -358,23 +427,24 @@ router.get('/monthly-trend', handle('monthly-trend', async (req, res) => {
   const last = months[months.length - 1];
   const endExclusive = new Date(Date.UTC(last.year, last.month, 1)).toISOString().slice(0, 10);
 
+  const biz = businessOf(req.query);
   const [revByMonth, expByMonth, yearsRow] = await Promise.all([
     pool.query(`
       SELECT to_char(date, 'YYYY-MM') AS month, SUM(net_amount)::float AS revenue
       FROM finance_entries
-      WHERE payment_status <> 'cancelled' AND date >= $1 AND date < $2
-      GROUP BY 1`, [start, endExclusive]),
+      WHERE payment_status <> 'cancelled' AND date >= $2 AND date < $3 AND ${IN_BUSINESS()}
+      GROUP BY 1`, [biz, start, endExclusive]),
     pool.query(`
       SELECT to_char(date, 'YYYY-MM') AS month, SUM(amount)::float AS expenses
       FROM finance_expenses
-      WHERE date >= $1 AND date < $2
-      GROUP BY 1`, [start, endExclusive]),
+      WHERE date >= $2 AND date < $3 AND ${IN_BUSINESS()}
+      GROUP BY 1`, [biz, start, endExclusive]),
     pool.query(`
       SELECT MIN(y)::int AS min_year FROM (
-        SELECT EXTRACT(YEAR FROM date) AS y FROM finance_entries
+        SELECT EXTRACT(YEAR FROM date) AS y FROM finance_entries WHERE ${IN_BUSINESS()}
         UNION ALL
-        SELECT EXTRACT(YEAR FROM date) AS y FROM finance_expenses
-      ) years`),
+        SELECT EXTRACT(YEAR FROM date) AS y FROM finance_expenses WHERE ${IN_BUSINESS()}
+      ) years`, [biz]),
   ]);
 
   const revMap = Object.fromEntries(revByMonth.rows.map((x) => [x.month, num(x.revenue)]));
@@ -419,6 +489,8 @@ router.get('/transactions', handle('transactions', async (req, res) => {
     if (!PAYMENT_STATUS.includes(q.payment_status)) throw new InputError('payment_status is not valid');
     add('payment_status = ?', q.payment_status);
   }
+  const biz = businessOf(q);
+  if (biz) add('business = ?', biz);
   if (q.from) add('date >= ?::date', date(q, 'from'));
   if (q.to) add('date <= ?::date', date(q, 'to'));
   let limit = '';
@@ -429,11 +501,11 @@ router.get('/transactions', handle('transactions', async (req, res) => {
   }
 
   const { rows } = await pool.query(`
-    SELECT id, kind, ${DATE_TEXT('date')}, source_id, source_name, description, title, client_name, vendor,
+    SELECT id, kind, business, ${DATE_TEXT('date')}, source_id, source_name, description, title, client_name, vendor,
       category, billing_cycle, ${DATE_TEXT('renewal_date')}, gross_amount, fee_amount, net_amount, amount,
       payment_status, payout_status, url, notes, created_at
     FROM (
-      SELECT e.id, 'income' AS kind, e.date, e.source_id,
+      SELECT e.id, 'income' AS kind, e.business, e.date, e.source_id,
         COALESCE(s.name, 'Unknown') AS source_name,
         COALESCE(e.title, e.client_name, 'Revenue') AS description,
         e.title, e.client_name, NULL::text AS vendor, NULL::varchar AS category,
@@ -443,13 +515,13 @@ router.get('/transactions', handle('transactions', async (req, res) => {
         e.payment_status, e.payout_status, e.url, e.notes, e.created_at
       FROM finance_entries e LEFT JOIN finance_sources s ON s.id = e.source_id
       UNION ALL
-      SELECT p.id, 'payout', p.date, p.source_id, COALESCE(s.name, 'Unknown'), 'Payout received',
+      SELECT p.id, 'payout', p.business, p.date, p.source_id, COALESCE(s.name, 'Unknown'), 'Payout received',
         NULL, NULL, NULL, NULL, NULL, NULL,
         NULL, NULL, p.amount::float, p.amount::float,
         'paid', 'complete', NULL, p.notes, p.created_at
       FROM finance_payouts p LEFT JOIN finance_sources s ON s.id = p.source_id
       UNION ALL
-      SELECT x.id, 'expense', x.date, NULL, COALESCE(x.vendor, x.name), x.name,
+      SELECT x.id, 'expense', x.business, x.date, NULL, COALESCE(x.vendor, x.name), x.name,
         NULL, NULL, x.vendor, x.category, x.billing_cycle, x.renewal_date,
         NULL, NULL, x.amount::float, (x.amount * -1)::float,
         x.payment_status, NULL, NULL, x.notes, x.created_at
@@ -463,6 +535,7 @@ router.get('/transactions', handle('transactions', async (req, res) => {
 
 // ── Sources ───────────────────────────────────────────────────────────────────
 router.get('/sources', handle('sources', async (req, res) => {
+  const biz = businessOf(req.query);
   const { rows } = await pool.query(`
     SELECT s.*,
       COALESCE((SELECT SUM(e.net_amount) FROM finance_entries e
@@ -471,8 +544,20 @@ router.get('/sources', handle('sources', async (req, res) => {
                 WHERE e.source_id = s.id AND e.payment_status <> 'cancelled'), 0) AS lifetime_net,
       (SELECT COUNT(*) FROM finance_entries e WHERE e.source_id = s.id)::int AS entry_count,
       (SELECT ${DATE_TEXT('MAX(e.date)', 'd')} FROM finance_entries e WHERE e.source_id = s.id) AS last_entry_date
-    FROM finance_sources s ORDER BY s.id`);
+    FROM finance_sources s WHERE ${IN_BUSINESS('s.business')}
+    ORDER BY (s.business <> '${HOME_BUSINESS}'), s.business, s.id`, [biz]);
   res.json({ sources: rows });
+}));
+
+// ── Linked hubs ───────────────────────────────────────────────────────────────
+const linksBody = () => ({
+  businesses: Object.entries(BUSINESSES).map(([key, label]) => ({ key, label })),
+  links: financeSync.status(),
+});
+router.get('/links', handle('links', async (req, res) => res.json(linksBody())));
+router.post('/sync', handle('sync', async (req, res) => {
+  await financeSync.sync({ minGapMs: 5_000 });
+  res.json(linksBody());
 }));
 
 const SOURCE_COLS = ['name', 'type', 'default_gross', 'fee_type', 'fee_value', 'payout_threshold', 'status', 'notes'];
@@ -490,17 +575,17 @@ router.put('/sources/:id', handle('update source', async (req, res) => {
   const d = parseSource(req.body);
   const { rows } = await pool.query(
     `UPDATE finance_sources SET ${SOURCE_COLS.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = now()
-     WHERE id = $${SOURCE_COLS.length + 1} RETURNING *`,
+     WHERE id = $${SOURCE_COLS.length + 1} AND business = '${HOME_BUSINESS}' RETURNING *`,
     [...SOURCE_COLS.map((k) => d[k]), id]);
-  if (!rows.length) return notFound(res);
+  if (!rows.length) return notFoundOrLinked(res, 'finance_sources', id);
   res.json({ source: rows[0] });
 }));
 
 router.delete('/sources/:id', handle('delete source', async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return notFound(res);
-  const { rowCount } = await pool.query('DELETE FROM finance_sources WHERE id = $1', [id]);
-  if (!rowCount) return notFound(res);
+  const { rowCount } = await pool.query(`DELETE FROM finance_sources WHERE id = $1 AND business = '${HOME_BUSINESS}'`, [id]);
+  if (!rowCount) return notFoundOrLinked(res, 'finance_sources', id);
   res.json({ ok: true });
 }));
 
@@ -522,6 +607,7 @@ router.get('/entries', handle('entries', async (req, res) => {
 
 router.post('/entries', handle('create entry', async (req, res) => {
   const d = parseEntry(req.body);
+  await assertHomeSource(d.source_id);
   const { rows } = await pool.query(
     `INSERT INTO finance_entries (${ENTRY_COLS.join(', ')})
      VALUES (${ENTRY_COLS.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`,
@@ -533,19 +619,20 @@ router.put('/entries/:id', handle('update entry', async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return notFound(res);
   const d = parseEntry(req.body);
+  await assertHomeSource(d.source_id);
   const { rows } = await pool.query(
     `UPDATE finance_entries SET ${ENTRY_COLS.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = now()
-     WHERE id = $${ENTRY_COLS.length + 1} RETURNING *`,
+     WHERE id = $${ENTRY_COLS.length + 1} AND business = '${HOME_BUSINESS}' RETURNING *`,
     [...ENTRY_COLS.map((k) => d[k]), id]);
-  if (!rows.length) return notFound(res);
+  if (!rows.length) return notFoundOrLinked(res, 'finance_entries', id);
   res.json({ entry: rows[0] });
 }));
 
 router.delete('/entries/:id', handle('delete entry', async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return notFound(res);
-  const { rowCount } = await pool.query('DELETE FROM finance_entries WHERE id = $1', [id]);
-  if (!rowCount) return notFound(res);
+  const { rowCount } = await pool.query(`DELETE FROM finance_entries WHERE id = $1 AND business = '${HOME_BUSINESS}'`, [id]);
+  if (!rowCount) return notFoundOrLinked(res, 'finance_entries', id);
   res.json({ ok: true });
 }));
 
@@ -560,6 +647,7 @@ router.get('/payouts', handle('payouts', async (req, res) => {
 
 router.post('/payouts', handle('create payout', async (req, res) => {
   const d = parsePayout(req.body);
+  await assertHomeSource(d.source_id);
   const client = await pool.connect();
   try {
     await client.query('BEGIN');
@@ -569,7 +657,7 @@ router.post('/payouts', handle('create payout', async (req, res) => {
     if (d.mark_entries_paid) {
       await client.query(
         `UPDATE finance_entries SET payout_status = 'paid_out', updated_at = now()
-         WHERE source_id = $1 AND payout_status IN ('not_ready', 'ready_for_payout')`, [d.source_id]);
+         WHERE source_id = $1 AND business = '${HOME_BUSINESS}' AND payout_status IN ('not_ready', 'ready_for_payout')`, [d.source_id]);
     }
     await client.query('COMMIT');
     res.status(201).json({ payout: rows[0] });
@@ -584,8 +672,8 @@ router.post('/payouts', handle('create payout', async (req, res) => {
 router.delete('/payouts/:id', handle('delete payout', async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return notFound(res);
-  const { rowCount } = await pool.query('DELETE FROM finance_payouts WHERE id = $1', [id]);
-  if (!rowCount) return notFound(res);
+  const { rowCount } = await pool.query(`DELETE FROM finance_payouts WHERE id = $1 AND business = '${HOME_BUSINESS}'`, [id]);
+  if (!rowCount) return notFoundOrLinked(res, 'finance_payouts', id);
   res.json({ ok: true });
 }));
 
@@ -622,17 +710,17 @@ router.put('/expenses/:id', handle('update expense', async (req, res) => {
   const d = parseExpense(req.body);
   const { rows } = await pool.query(
     `UPDATE finance_expenses SET ${EXPENSE_COLS.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = now()
-     WHERE id = $${EXPENSE_COLS.length + 1} RETURNING *`,
+     WHERE id = $${EXPENSE_COLS.length + 1} AND business = '${HOME_BUSINESS}' RETURNING *`,
     [...EXPENSE_COLS.map((k) => d[k]), id]);
-  if (!rows.length) return notFound(res);
+  if (!rows.length) return notFoundOrLinked(res, 'finance_expenses', id);
   res.json({ expense: rows[0] });
 }));
 
 router.delete('/expenses/:id', handle('delete expense', async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return notFound(res);
-  const { rowCount } = await pool.query('DELETE FROM finance_expenses WHERE id = $1', [id]);
-  if (!rowCount) return notFound(res);
+  const { rowCount } = await pool.query(`DELETE FROM finance_expenses WHERE id = $1 AND business = '${HOME_BUSINESS}'`, [id]);
+  if (!rowCount) return notFoundOrLinked(res, 'finance_expenses', id);
   res.json({ ok: true });
 }));
 

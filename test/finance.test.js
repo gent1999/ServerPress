@@ -3,6 +3,7 @@
 import { test, describe, before, after } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import http from 'node:http';
 
 const TEST_DB = process.env.TEST_DATABASE_URL;
 const { parseEntry, parseExpense, parsePayout, parseSource, parseId } = await import('../routes/finance.js');
@@ -43,8 +44,19 @@ describe('finance input parsing', () => {
 });
 
 describe('finance routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'TEST_DATABASE_URL not set' }, () => {
-  let child, base, out = '', token;
+  let child, base, out = '', token, feedServer, feedHits = 0;
+  // Fake Cry808 feed (what Server808 /api/finance/feed returns). Empty until the linked-hub tests fill it.
+  const FEED_TOKEN = 'feed-test-' + 'a'.repeat(40);
+  const feed = { status: 200, body: { sources: [], entries: [], payouts: [], expenses: [] } };
   before(async () => {
+    feedServer = http.createServer((rq, rs) => {
+      feedHits++;
+      if (rq.headers.authorization !== `Bearer ${FEED_TOKEN}`) { rs.writeHead(401); return rs.end('{}'); }
+      rs.writeHead(feed.status, { 'Content-Type': 'application/json' });
+      rs.end(typeof feed.body === 'string' ? feed.body : JSON.stringify(feed.body));
+    });
+    await new Promise((r) => feedServer.listen(0, '127.0.0.1', r));
+    const feedUrl = `http://127.0.0.1:${feedServer.address().port}/api/finance/feed?site=cry808`;
     if (!/@(localhost|127\.0\.0\.1|sp-testdb)[:/]/.test(TEST_DB)) throw new Error('TEST_DATABASE_URL must point at a local throwaway database');
     const { default: pg } = await import('pg');
     const p = new pg.Pool({ connectionString: TEST_DB, ssl: false });
@@ -57,7 +69,8 @@ describe('finance routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'T
     child = spawn(process.execPath, ['server.js'], { cwd: new URL('..', import.meta.url),
       env: { ...process.env, PORT: String(port), DATABASE_URL: TEST_DB, DATABASE_SSL: 'disable', TRUST_PROXY: '1', JWT_SECRET: 'test-only-' + 'f'.repeat(40),
              EMAIL_USER: 'dry@example.invalid', EMAIL_PASSWORD: 'x', OWNER_EMAIL: 'owner@example.invalid', EMAIL_DRY_RUN: '1',
-             GOOGLE_SERVICE_ACCOUNT_KEY: '', GA_PROPERTY_ID: '', GSC_SITE_URL: '' }, stdio: ['ignore', 'pipe', 'pipe'] });
+             GOOGLE_SERVICE_ACCOUNT_KEY: '', GA_PROPERTY_ID: '', GSC_SITE_URL: '',
+             CRY808_FINANCE_FEED_URL: feedUrl, CRY808_FINANCE_FEED_TOKEN: FEED_TOKEN, FINANCE_SYNC_SECONDS: '3600' }, stdio: ['ignore', 'pipe', 'pipe'] });
     child.stdout.on('data', (d) => { out += d; }); child.stderr.on('data', (d) => { out += d; });
     for (let i = 0; i < 50 && !out.includes('listening'); i++) await new Promise((r) => setTimeout(r, 100));
     base = `http://127.0.0.1:${port}`;
@@ -66,7 +79,7 @@ describe('finance routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'T
     token = (await (await req('/api/auth/login', { method: 'POST', body: { email: 'fin@example.invalid', password: 'correct-horse-battery' } })).json()).token;
     assert.ok(token);
   });
-  after(() => child?.kill());
+  after(() => { child?.kill(); feedServer?.close(); });
   const req = (path, { method = 'GET', body, token: t } = {}) => fetch(base + path, { method,
     headers: { 'Content-Type': 'application/json', ...(t ? { Authorization: 'Bearer ' + t } : {}) },
     body: body ? JSON.stringify(body) : undefined });
@@ -155,5 +168,149 @@ describe('finance routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'T
   test('database errors are not leaked to the browser', async () => {
     const r = await json('/api/finance/entries', { method: 'POST', body: { title: 'x'.repeat(301) } });
     assert.equal(r.status, 400); assert.match(r.body.message, /too long/);
+  });
+
+  // ── Linked Cry808 hub ────────────────────────────────────────────────────────
+  const C = {
+    sources: [
+      { id: 1, name: 'Fiverr', type: 'article_sale', default_gross: '5.00', fee_type: 'percentage', fee_value: '20.00', payout_threshold: '0.00', status: 'active', notes: null },
+      { id: 2, name: 'OneSubmit', type: 'article_sale', default_gross: '3.00', fee_type: 'none', fee_value: '0.00', payout_threshold: '50.00', status: 'active', notes: null },
+    ],
+    entries: [
+      { id: 10, date: '2026-11-20', source_id: 1, title: 'Cry808 article', url: 'https://cry808.com/a', client_name: 'Artist C', gross_amount: '5.00', fee_amount: '1.00', net_amount: '4.00', payment_status: 'paid', payout_status: 'paid_out', notes: null },
+      { id: 11, date: '2026-11-21', source_id: 2, title: 'OneSubmit post', url: null, client_name: null, gross_amount: '3.00', fee_amount: '0.00', net_amount: '3.00', payment_status: 'paid', payout_status: 'not_ready', notes: null },
+    ],
+    payouts: [{ id: 5, source_id: 1, amount: '4.00', date: '2026-11-25', notes: null }],
+    expenses: [{ id: 7, name: 'cry808.com domain', category: 'domain', amount: '10.00', billing_cycle: 'yearly', vendor: 'Namecheap', date: '2026-11-01', renewal_date: null, payment_status: 'paid', notes: null }],
+  };
+  const sync = () => json('/api/finance/sync', { method: 'POST' });
+  const linked = async () => (await json('/api/finance/transactions?business=cry808')).body.transactions;
+  const local = async () => (await json('/api/finance/transactions?business=pluggpress')).body.transactions;
+  let localBefore;
+
+  test('Cry808 rows are copied in, tagged, and count toward PluggPress totals', async () => {
+    localBefore = await local();
+    const before = (await json('/api/finance/summary')).body;
+    feed.body = structuredClone(C);
+    await new Promise((r) => setTimeout(r, 5100)); // sync runs at most every 5s on demand
+    const s = await sync();
+    assert.equal(s.status, 200, JSON.stringify(s.body));
+    const link = s.body.links.find((l) => l.key === 'cry808');
+    assert.equal(link.configured, true); assert.equal(link.lastError, null, link.lastError); assert.ok(link.lastSyncAt);
+    assert.ok(!JSON.stringify(s.body).includes(FEED_TOKEN), 'the sync key is never returned');
+
+    const tx = await linked();
+    assert.equal(tx.length, 4);
+    assert.ok(tx.every((t) => t.business === 'cry808'));
+    const art = tx.find((t) => t.description === 'Cry808 article');
+    assert.equal(art.source_name, 'Fiverr'); assert.equal(art.date, '2026-11-20'); assert.equal(art.net_amount, 4);
+    assert.equal(tx.find((t) => t.kind === 'payout').source_name, 'Fiverr');
+    assert.deepEqual(await local(), localBefore, 'PluggPress rows untouched');
+
+    const after = (await json('/api/finance/summary')).body;
+    assert.equal(Math.round((after.totalNetRevenue - before.totalNetRevenue) * 100) / 100, 7);
+    assert.equal(Math.round((after.totalExpenses - before.totalExpenses) * 100) / 100, 10);
+    const cry = after.byBusiness.find((b) => b.business === 'cry808');
+    assert.deepEqual([cry.label, cry.netRevenue, cry.expenses, cry.profit], ['Cry808', 7, 10, -3]);
+    assert.equal(after.byBusiness[0].business, 'pluggpress');
+    const only = (await json('/api/finance/summary?business=cry808')).body;
+    assert.equal(only.totalNetRevenue, 7); assert.equal(only.totalExpenses, 10);
+    assert.equal(only.payoutProgressBySource.find((p) => p.sourceName === 'OneSubmit').pendingBalance, 3);
+    assert.equal((await json('/api/finance/summary?business=nope')).status, 400);
+    const srcs = (await json('/api/finance/sources')).body.sources;
+    assert.deepEqual(srcs.filter((x) => x.business === 'cry808').map((x) => x.name), ['Fiverr', 'OneSubmit']);
+    assert.equal(srcs[0].business, 'pluggpress', 'own sources listed first');
+    const tr = (await json('/api/finance/monthly-trend?range=2026&business=cry808')).body.trend;
+    assert.equal(tr[10].revenue, 7); assert.equal(tr[10].expenses, 10);
+  });
+
+  test('copies are read-only on PluggPress; Cry808 sources cannot be used for new rows', async () => {
+    const tx = await linked();
+    const inc = tx.find((t) => t.kind === 'income');
+    const exp = tx.find((t) => t.kind === 'expense');
+    const pay = tx.find((t) => t.kind === 'payout');
+    const put = await json(`/api/finance/entries/${inc.id}`, { method: 'PUT', body: { ...inc, source_id: '', notes: 'x' } });
+    assert.equal(put.status, 409); assert.match(put.body.message, /Cry808/);
+    assert.equal((await json(`/api/finance/entries/${inc.id}`, { method: 'DELETE' })).status, 409);
+    assert.equal((await json(`/api/finance/expenses/${exp.id}`, { method: 'PUT', body: { name: 'x' } })).status, 409);
+    assert.equal((await json(`/api/finance/expenses/${exp.id}`, { method: 'DELETE' })).status, 409);
+    assert.equal((await json(`/api/finance/payouts/${pay.id}`, { method: 'DELETE' })).status, 409);
+    const cSrc = (await json('/api/finance/sources?business=cry808')).body.sources[0];
+    assert.equal((await json(`/api/finance/sources/${cSrc.id}`, { method: 'PUT', body: { name: 'x' } })).status, 409);
+    assert.equal((await json(`/api/finance/sources/${cSrc.id}`, { method: 'DELETE' })).status, 409);
+    const e = await json('/api/finance/entries', { method: 'POST', body: { source_id: cSrc.id, gross_amount: 5 } });
+    assert.equal(e.status, 400); assert.match(e.body.message, /Cry808/);
+    assert.equal((await json('/api/finance/payouts', { method: 'POST', body: { source_id: cSrc.id, amount: 5 } })).status, 400);
+    assert.equal((await linked()).length, 4, 'nothing changed');
+  });
+
+  test('edits and deletes on Cry808 flow through; repeat syncs change nothing', async () => {
+    feed.body.entries[0].net_amount = '4.50';
+    feed.body.entries[0].title = 'Cry808 article (edited)';
+    feed.body.entries.splice(1, 1);           // entry 11 deleted on Cry808
+    feed.body.sources[1].name = 'OneSubmit.io';
+    await new Promise((r) => setTimeout(r, 5100));
+    await sync();
+    let tx = await linked();
+    assert.equal(tx.length, 3);
+    assert.equal(tx.find((t) => t.kind === 'income').description, 'Cry808 article (edited)');
+    assert.equal(tx.find((t) => t.kind === 'income').net_amount, 4.5);
+    assert.ok((await json('/api/finance/sources?business=cry808')).body.sources.some((x) => x.name === 'OneSubmit.io'));
+    const ids = tx.map((t) => `${t.kind}${t.id}`).sort();
+
+    await new Promise((r) => setTimeout(r, 5100));
+    const again = (await sync()).body.links[0].lastResult;
+    assert.deepEqual(again, { added_or_updated: 0, removed: 0 });
+    tx = await linked();
+    assert.deepEqual(tx.map((t) => `${t.kind}${t.id}`).sort(), ids, 'same rows, same ids');
+    assert.deepEqual(await local(), localBefore, 'PluggPress rows untouched');
+  });
+
+  test('a failing or malformed feed changes nothing', async () => {
+    const snapshot = await linked();
+    for (const bad of [{ status: 500, body: {} }, { status: 200, body: 'not json' },
+      { status: 200, body: { ...C, entries: [{ ...C.entries[0], date: '2026-13-01' }] } },
+      { status: 200, body: { ...C, entries: [C.entries[0], C.entries[0]] } },
+      { status: 200, body: { sources: [] } }]) {
+      Object.assign(feed, bad);
+      await new Promise((r) => setTimeout(r, 5100));
+      const link = (await sync()).body.links[0];
+      assert.ok(link.lastError, JSON.stringify(bad).slice(0, 80));
+      assert.deepEqual(await linked(), snapshot);
+    }
+    // Emptied on Cry808 -> emptied here, PluggPress's own rows stay.
+    Object.assign(feed, { status: 200, body: { sources: [], entries: [], payouts: [], expenses: [] } });
+    await new Promise((r) => setTimeout(r, 5100));
+    const ok = (await sync()).body.links[0];
+    assert.equal(ok.lastError, null);
+    assert.equal((await linked()).length, 0);
+    assert.equal((await json('/api/finance/sources?business=cry808')).body.sources.length, 0);
+    assert.deepEqual(await local(), localBefore);
+  });
+
+  test('links endpoint needs admin; sync is admin only', async () => {
+    assert.equal((await req('/api/finance/links')).status, 401);
+    assert.equal((await req('/api/finance/sync', { method: 'POST' })).status, 401);
+    const l = await json('/api/finance/links');
+    assert.deepEqual(l.body.businesses.map((b) => b.key), ['pluggpress', 'cry808']);
+    assert.ok(feedHits > 0);
+  });
+});
+
+describe('finance feed validation', async () => {
+  const { normalizeFeed } = await import('../utils/financeSync.js');
+  const ok = { sources: [], entries: [], payouts: [], expenses: [] };
+  test('accepts an empty feed, rejects broken ones', () => {
+    assert.deepEqual(normalizeFeed(ok), ok);
+    for (const bad of [null, {}, { ...ok, entries: [{ id: 'x', date: '2026-01-01' }] },
+      { ...ok, expenses: [{ id: 1, name: 'x', amount: 'NaN', date: '2026-01-01' }] },
+      { ...ok, payouts: [{ id: 1, amount: 1 }] },
+      { ...ok, entries: [{ id: 1, date: '2026-01-01', source_id: -4 }] }]) {
+      assert.throws(() => normalizeFeed(bad));
+    }
+  });
+  test('long text is trimmed to the column sizes', () => {
+    const n = normalizeFeed({ ...ok, sources: [{ id: 1, name: 'n'.repeat(500) }] });
+    assert.equal(n.sources[0].name.length, 100); assert.equal(n.sources[0].fee_type, 'none');
   });
 });
