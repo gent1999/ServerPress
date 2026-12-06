@@ -36,7 +36,11 @@ export const SOURCE_STATUS = ['active', 'pending', 'inactive'];
 export const PAYMENT_STATUS = ['pending', 'paid', 'cancelled'];
 export const PAYOUT_STATUS = ['not_ready', 'ready_for_payout', 'paid_out'];
 export const EXPENSE_PAYMENT = ['paid', 'pending'];
-export const CATEGORIES = ['domain', 'hosting', 'software', 'ads', 'other'];
+// 'acquisition' = buying a site/brand: counts in lifetime totals but is kept
+// apart from operating expenses (KPIs, "this month", the monthly chart).
+export const CATEGORIES = ['domain', 'hosting', 'software', 'ads', 'other', 'acquisition'];
+export const ACQUISITION = 'acquisition';
+const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 export const CYCLES = ['one_time', 'monthly', 'yearly'];
 
 let tablesReady = false;
@@ -337,8 +341,10 @@ router.get('/summary', handle('summary', async (req, res) => {
     pool.query(`
       SELECT
         COALESCE(SUM(amount),0) AS total,
-        COALESCE(SUM(amount) FILTER (WHERE billing_cycle = 'monthly'),0) AS monthly,
-        COALESCE(SUM(amount / 12.0) FILTER (WHERE billing_cycle = 'yearly'),0) AS yearly_monthly
+        COALESCE(SUM(amount) FILTER (WHERE category <> '${ACQUISITION}'),0) AS operating,
+        COALESCE(SUM(amount) FILTER (WHERE category = '${ACQUISITION}'),0) AS acquisitions,
+        COALESCE(SUM(amount) FILTER (WHERE billing_cycle = 'monthly' AND category <> '${ACQUISITION}'),0) AS monthly,
+        COALESCE(SUM(amount / 12.0) FILTER (WHERE billing_cycle = 'yearly' AND category <> '${ACQUISITION}'),0) AS yearly_monthly
       FROM finance_expenses WHERE ${IN_BUSINESS()}`, [biz]),
     pool.query(`
       SELECT s.id, s.name, s.business, s.payout_threshold,
@@ -357,17 +363,23 @@ router.get('/summary', handle('summary', async (req, res) => {
       ORDER BY renewal_date ASC
       LIMIT 10`, [biz]),
     pool.query(`
-      SELECT business, COALESCE(SUM(net),0) AS net, COALESCE(SUM(spent),0) AS spent FROM (
-        SELECT business, net_amount AS net, 0 AS spent FROM finance_entries WHERE payment_status <> 'cancelled'
+      SELECT business, COALESCE(SUM(net),0) AS net, COALESCE(SUM(spent),0) AS spent, COALESCE(SUM(acquired),0) AS acquired FROM (
+        SELECT business, net_amount AS net, 0 AS spent, 0 AS acquired FROM finance_entries WHERE payment_status <> 'cancelled'
         UNION ALL
-        SELECT business, 0, amount FROM finance_expenses
+        SELECT business, 0,
+          CASE WHEN category = '${ACQUISITION}' THEN 0 ELSE amount END,
+          CASE WHEN category = '${ACQUISITION}' THEN amount ELSE 0 END
+        FROM finance_expenses
       ) t GROUP BY business`),
   ]);
   const byBiz = Object.fromEntries(perBusiness.rows.map((r) => [r.business, r]));
   const byBusiness = [...new Set([HOME_BUSINESS, ...financeSync.configured(), ...Object.keys(byBiz)])].map((key) => {
     const net = num(byBiz[key]?.net);
     const spent = num(byBiz[key]?.spent);
-    return { business: key, label: BUSINESSES[key] || key, netRevenue: net, expenses: spent, profit: net - spent };
+    const acquired = num(byBiz[key]?.acquired);
+    // expenses = operating only; profit still subtracts acquisitions (lifetime).
+    return { business: key, label: BUSINESSES[key] || key, netRevenue: net, expenses: spent, acquisitions: acquired,
+             profit: round2(net - spent - acquired) };
   });
 
   const r = revRow.rows[0];
@@ -382,8 +394,11 @@ router.get('/summary', handle('summary', async (req, res) => {
     totalNetRevenue: totalNet,
     paidRevenue: num(r.paid_rev),
     pendingRevenue: num(r.pending_rev),
+    // totalExpenses = operating + acquisitions (lifetime); shown split in the hub.
     totalExpenses: totalExp,
-    lifetimeProfit: totalNet - totalExp,
+    operatingExpenses: num(e.operating),
+    acquisitions: num(e.acquisitions),
+    lifetimeProfit: round2(totalNet - totalExp),
     currentMonthRevenue: monthRev,
     lastMonthRevenue: num(r.last_month_rev),
     currentMonthProfit: monthRev - monthlyExp,
@@ -428,14 +443,16 @@ router.get('/monthly-trend', handle('monthly-trend', async (req, res) => {
   const endExclusive = new Date(Date.UTC(last.year, last.month, 1)).toISOString().slice(0, 10);
 
   const biz = businessOf(req.query);
-  const [revByMonth, expByMonth, yearsRow] = await Promise.all([
+  const [revByMonth, expByMonth, yearsRow, acqRows] = await Promise.all([
     pool.query(`
       SELECT to_char(date, 'YYYY-MM') AS month, SUM(net_amount)::float AS revenue
       FROM finance_entries
       WHERE payment_status <> 'cancelled' AND date >= $2 AND date < $3 AND ${IN_BUSINESS()}
       GROUP BY 1`, [biz, start, endExclusive]),
     pool.query(`
-      SELECT to_char(date, 'YYYY-MM') AS month, SUM(amount)::float AS expenses
+      SELECT to_char(date, 'YYYY-MM') AS month,
+        COALESCE(SUM(amount) FILTER (WHERE category <> '${ACQUISITION}'),0)::float AS expenses,
+        COALESCE(SUM(amount) FILTER (WHERE category = '${ACQUISITION}'),0)::float AS acquisitions
       FROM finance_expenses
       WHERE date >= $2 AND date < $3 AND ${IN_BUSINESS()}
       GROUP BY 1`, [biz, start, endExclusive]),
@@ -445,18 +462,27 @@ router.get('/monthly-trend', handle('monthly-trend', async (req, res) => {
         UNION ALL
         SELECT EXTRACT(YEAR FROM date) AS y FROM finance_expenses WHERE ${IN_BUSINESS()}
       ) years`, [biz]),
+    // Each acquisition, for the chart's marker + hover (never part of the Y scale).
+    pool.query(`
+      SELECT id, business, ${DATE_TEXT('date')}, to_char(date, 'YYYY-MM') AS month, amount::float AS amount, name, vendor
+      FROM finance_expenses
+      WHERE category = '${ACQUISITION}' AND date >= $2 AND date < $3 AND ${IN_BUSINESS()}
+      ORDER BY date, id`, [biz, start, endExclusive]),
   ]);
 
   const revMap = Object.fromEntries(revByMonth.rows.map((x) => [x.month, num(x.revenue)]));
   const expMap = Object.fromEntries(expByMonth.rows.map((x) => [x.month, num(x.expenses)]));
+  const acqMap = Object.fromEntries(expByMonth.rows.map((x) => [x.month, num(x.acquisitions)]));
   const trend = months.map((m) => {
     const k = key(m);
     const revenue = revMap[k] || 0;
     const expenses = expMap[k] || 0;
+    const acquisitions = acqMap[k] || 0;
     return {
       month: k,
       label: new Date(Date.UTC(m.year, m.month - 1, 1)).toLocaleDateString('en-US', { month: 'short', timeZone: 'UTC' }),
-      year: m.year, revenue, expenses, profit: revenue - expenses,
+      // expenses = operating only; acquisitions are separate (and still in profit).
+      year: m.year, revenue, expenses, acquisitions, profit: round2(revenue - expenses - acquisitions),
     };
   });
 
@@ -465,7 +491,8 @@ router.get('/monthly-trend', handle('monthly-trend', async (req, res) => {
   const availableYears = [];
   for (let y = thisYear; y >= minYear; y--) availableYears.push(y);
 
-  res.json({ trend, availableYears, range: isYear ? range : 'last12' });
+  const acquisitions = acqRows.rows.map((a) => ({ ...a, amount: num(a.amount) }));
+  res.json({ trend, acquisitions, availableYears, range: isYear ? range : 'last12' });
 }));
 
 // ── Unified ledger ────────────────────────────────────────────────────────────
@@ -484,6 +511,14 @@ router.get('/transactions', handle('transactions', async (req, res) => {
     const id = parseId(q.source_id);
     if (!id) throw new InputError('source_id is not valid');
     add('source_id = ?', id);
+  }
+  if (q.category) {
+    if (!CATEGORIES.includes(q.category)) throw new InputError('category is not valid');
+    add('category = ?', q.category);
+  }
+  if (q.exclude_category) {
+    if (!CATEGORIES.includes(q.exclude_category)) throw new InputError('exclude_category is not valid');
+    add('category IS DISTINCT FROM ?', q.exclude_category);
   }
   if (q.payment_status) {
     if (!PAYMENT_STATUS.includes(q.payment_status)) throw new InputError('payment_status is not valid');

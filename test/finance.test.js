@@ -165,6 +165,34 @@ describe('finance routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'T
     assert.equal((await json('/api/finance/sources')).body.sources.length, 3);
   });
 
+  test('acquisitions: in lifetime totals, apart from operating expenses and the chart scale', async () => {
+    const s0 = (await json('/api/finance/summary')).body;
+    const a = await json('/api/finance/expenses', { method: 'POST', body: { name: 'Bought a blog', vendor: 'Flippa', category: 'acquisition', amount: 2000, date: '2026-07-14' } });
+    assert.equal(a.status, 201, JSON.stringify(a.body));
+    const s = (await json('/api/finance/summary')).body;
+    assert.equal(s.acquisitions, 2000);
+    assert.equal(s.operatingExpenses, s0.operatingExpenses, 'operating expenses unchanged');
+    assert.equal(s.totalExpenses, s0.totalExpenses + 2000, 'lifetime total includes it');
+    assert.equal(s.lifetimeProfit, Math.round((s0.lifetimeProfit - 2000) * 100) / 100);
+    assert.equal(s.monthlyExpenses, s0.monthlyExpenses, 'not a monthly cost');
+    assert.equal(s.operatingExpenses + s.acquisitions, s.totalExpenses);
+    const home = s.byBusiness.find((b) => b.business === 'pluggpress');
+    assert.equal(home.acquisitions, 2000);
+    assert.equal(home.expenses, s.operatingExpenses);
+    const tr = (await json('/api/finance/monthly-trend?range=2026')).body;
+    const jul = tr.trend.find((m) => m.month === '2026-07');
+    assert.deepEqual([jul.expenses, jul.acquisitions], [0, 2000]);
+    assert.equal(jul.profit, -2000);
+    assert.deepEqual(tr.acquisitions.map((x) => [x.date, x.amount, x.name, x.vendor, x.month, x.business]),
+      [['2026-07-14', 2000, 'Bought a blog', 'Flippa', '2026-07', 'pluggpress']]);
+    assert.ok(Math.max(...tr.trend.map((m) => Math.max(m.revenue, m.expenses))) < 2000, 'chart scale comes from revenue/operating only');
+    assert.equal((await json('/api/finance/transactions?category=acquisition')).body.transactions.length, 1);
+    assert.ok((await json('/api/finance/transactions?exclude_category=acquisition')).body.transactions.every((t) => t.category !== 'acquisition'));
+    assert.equal((await json('/api/finance/transactions?category=bogus')).status, 400);
+    assert.equal((await json(`/api/finance/expenses/${a.body.expense.id}`, { method: 'DELETE' })).status, 200);
+    assert.equal((await json('/api/finance/summary')).body.acquisitions, 0);
+  });
+
   test('database errors are not leaked to the browser', async () => {
     const r = await json('/api/finance/entries', { method: 'POST', body: { title: 'x'.repeat(301) } });
     assert.equal(r.status, 400); assert.match(r.body.message, /too long/);
@@ -264,6 +292,29 @@ describe('finance routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'T
     tx = await linked();
     assert.deepEqual(tx.map((t) => `${t.kind}${t.id}`).sort(), ids, 'same rows, same ids');
     assert.deepEqual(await local(), localBefore, 'PluggPress rows untouched');
+  });
+
+  test('a reclassified linked expense (-> acquisition) updates in place, no duplicate', async () => {
+    const before = (await json('/api/finance/transactions?business=cry808&type=expense')).body.transactions;
+    assert.equal(before.length, 1);
+    feed.body.expenses[0].category = 'acquisition';
+    await new Promise((r) => setTimeout(r, 5100));
+    const res = (await sync()).body.links[0].lastResult;
+    assert.deepEqual(res, { added_or_updated: 1, removed: 0 });
+    const after = (await json('/api/finance/transactions?business=cry808&type=expense')).body.transactions;
+    assert.equal(after.length, 1, 'still one row');
+    assert.equal(after[0].id, before[0].id, 'same row id');
+    assert.equal(after[0].category, 'acquisition');
+    const s = (await json('/api/finance/summary?business=cry808')).body;
+    assert.deepEqual([s.operatingExpenses, s.acquisitions, s.totalExpenses], [0, 10, 10]);
+    const tr = (await json('/api/finance/monthly-trend?range=2026&business=cry808')).body;
+    assert.equal(tr.trend[10].expenses, 0); assert.equal(tr.trend[10].acquisitions, 10);
+    assert.equal(tr.acquisitions.length, 1); assert.equal(tr.acquisitions[0].date, '2026-11-01');
+    // back to operating for the remaining tests
+    feed.body.expenses[0].category = 'domain';
+    await new Promise((r) => setTimeout(r, 5100));
+    await sync();
+    assert.equal((await json('/api/finance/transactions?business=cry808&type=expense')).body.transactions[0].category, 'domain');
   });
 
   test('a failing or malformed feed changes nothing', async () => {
