@@ -84,7 +84,7 @@ describe('finance routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'T
   test('starter sources are created once; sources CRUD', async () => {
     const s = await json('/api/finance/sources');
     assert.equal(s.status, 200, out);
-    assert.deepEqual(s.body.sources.map((x) => x.name), ['Genius Submissions', 'Guest Posts', 'Direct / Manual']);
+    assert.deepEqual(s.body.sources.map((x) => x.name), ['Fiverr', 'pluggpress.com', 'Direct / Manual']);
     genius = s.body.sources[0];
     const c = await json('/api/finance/sources', { method: 'POST', body: { name: 'Sponsorships', type: 'other', payout_threshold: '50' } });
     assert.equal(c.status, 201); extra = c.body.source;

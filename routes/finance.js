@@ -97,10 +97,10 @@ export async function ensureFinanceTables(db = pool) {
     `);
     if (!existed) {
       await client.query(`
-        INSERT INTO finance_sources (name, type, default_gross, status, notes) VALUES
-          ('Genius Submissions', 'product_sale', 5.00, 'active', 'Lyrics on Genius, $5 via Stripe'),
-          ('Guest Posts',        'guest_post',   0,    'active', 'Paid guest posts on pluggpress.com/blog'),
-          ('Direct / Manual',    'manual',       0,    'active', 'Manual or direct payments')
+        INSERT INTO finance_sources (name, type, fee_type, fee_value, status, notes) VALUES
+          ('Fiverr',          'product_sale', 'percentage', 20, 'active', 'Fiverr orders (Fiverr keeps 20%)'),
+          ('pluggpress.com',  'product_sale', 'none',       0,  'active', 'Orders through pluggpress.com (Stripe)'),
+          ('Direct / Manual', 'manual',       'none',       0,  'active', 'Manual or direct payments')
       `);
     }
     await client.query('COMMIT');
