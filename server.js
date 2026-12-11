@@ -8,6 +8,9 @@ import analyticsRoutes from "./routes/analytics.js";
 import searchConsoleRoutes from "./routes/searchConsole.js";
 import blogRoutes from "./routes/blog.js";
 import financeRoutes, { financeSync } from "./routes/finance.js";
+import Stripe from "stripe";
+import { createCompletePressRouter } from "./routes/completePress.js";
+import { startCompletePressReconciler } from "./utils/completePress.js";
 import authMiddleware from "./middleware/auth.js";
 import { trustProxySetting } from "./config/trustProxy.js";
 import { createHealthHandler } from "./routes/health.js";
@@ -31,6 +34,7 @@ const ALLOWED_ORIGINS = [
   'https://pluggpress.vercel.app',
   // Allow localhost in dev
   'http://localhost:5173',
+  'http://localhost:5174', // PluggPress `npm run dev` (the submit pages)
   'http://localhost:3000',
   'http://localhost:4173',
 ];
@@ -107,9 +111,15 @@ app.use("/api/analytics", analyticsRoutes);
 app.use("/api/search-console", searchConsoleRoutes);
 app.use("/api/blog", blogRoutes);
 app.use("/api/finance", financeRoutes);
+// Complete Press Bundle (routes/completePress.js). STRIPE_SECRET_KEY = the shared
+// Stripe account's key (read-only use here: retrieve/list sessions + fees).
+const stripe = process.env.STRIPE_SECRET_KEY ? new Stripe(process.env.STRIPE_SECRET_KEY) : null;
+app.use("/api/complete-press", createCompletePressRouter({ db: pool, stripe }));
 
 app.listen(PORT, () => {
   console.log(`✅ ServerPress listening on port ${PORT}`);
   // Copies linked finance hubs (Cry808) into the PluggPress hub; no-op unless configured.
   financeSync.start();
+  // Verifies Complete Press payments of customers who closed the tab; no-op without Stripe.
+  startCompletePressReconciler({ db: pool, stripe });
 });
