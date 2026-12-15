@@ -2,6 +2,9 @@ import express from 'express';
 import pool from '../config/db.js';
 import auth from '../middleware/auth.js';
 import { BUSINESSES, HOME_BUSINESS, createFinanceSync } from '../utils/financeSync.js';
+import {
+  COMMISSION_CATEGORY, PARTNER_STATUS, PARTNER_STATS_SQL, REFERRAL_DDL, SEED_PARTNERS, SETTLED_STATE_SQL, partnerView, reconcileReferrals,
+} from '../utils/financeReferrals.js';
 
 // PluggPress finance hub (admin only): a manual ledger of income, payouts and
 // expenses, plus the revenue sources they come from. Same API shape as the
@@ -15,6 +18,13 @@ import { BUSINESSES, HOME_BUSINESS, createFinanceSync } from '../utils/financeSy
 //   GET|POST /api/finance/entries, PUT|DELETE /api/finance/entries/:id    (income)
 //   GET|POST /api/finance/payouts, DELETE /api/finance/payouts/:id
 //   GET|POST /api/finance/expenses, PUT|DELETE /api/finance/expenses/:id
+//
+//   Referral partners (money PluggPress owes; utils/financeReferrals.js):
+//   GET|POST /api/finance/referral-partners, GET|PUT|DELETE /api/finance/referral-partners/:id
+//   PUT  /api/finance/entries/:id/referral        attribute any income (also synced copies) to a partner
+//   POST /api/finance/referral-partners/:id/payouts   record a manual payout (settles everything owed)
+//   DELETE /api/finance/referral-payouts/:id      undo a payout recorded by mistake
+//   POST /api/finance/referral-commissions/:id/reviewed   clear a review note
 //
 //   GET  /api/finance/links                   linked hubs (Cry808, ArtistHeat, 2koveralls) + last sync
 //   POST /api/finance/sync                    sync linked hubs now
@@ -38,7 +48,8 @@ export const PAYOUT_STATUS = ['not_ready', 'ready_for_payout', 'paid_out'];
 export const EXPENSE_PAYMENT = ['paid', 'pending'];
 // 'acquisition' = buying a site/brand: counts in lifetime totals but is kept
 // apart from operating expenses (KPIs, "this month", the monthly chart).
-export const CATEGORIES = ['domain', 'hosting', 'software', 'ads', 'other', 'acquisition'];
+// 'commission' = a referral partner payout; only created by recording a payout.
+export const CATEGORIES = ['domain', 'hosting', 'software', 'ads', 'other', 'acquisition', COMMISSION_CATEGORY];
 export const ACQUISITION = 'acquisition';
 const round2 = (n) => Math.round((n + Number.EPSILON) * 100) / 100;
 export const CYCLES = ['one_time', 'monthly', 'yearly'];
@@ -117,6 +128,17 @@ export async function ensureFinanceTables(db = pool) {
         ALTER TABLE ${t} ADD COLUMN IF NOT EXISTS external_id INTEGER;
         CREATE UNIQUE INDEX IF NOT EXISTS ${t}_link_uq ON ${t} (business, external_id) WHERE external_id IS NOT NULL;`);
     }
+    // Referral partners (additive tables). The first partner is added once, when the table is created.
+    const partnersExisted = (await client.query("SELECT to_regclass('finance_referral_partners') IS NOT NULL AS e")).rows[0].e;
+    await client.query(REFERRAL_DDL);
+    if (!partnersExisted) {
+      for (const sp of SEED_PARTNERS) {
+        await client.query(
+          `INSERT INTO finance_referral_partners (name, contact_name, commission_rate, min_payout, payment_method)
+           VALUES ($1,$2,$3,$4,$5) ON CONFLICT DO NOTHING`,
+          [sp.name, sp.contact_name, sp.commission_rate, sp.min_payout, sp.payment_method]);
+      }
+    }
     if (!existed) {
       await client.query(`
         INSERT INTO finance_sources (name, type, fee_type, fee_value, status, notes) VALUES
@@ -137,6 +159,7 @@ export async function ensureFinanceTables(db = pool) {
 
 // ── Input parsing ─────────────────────────────────────────────────────────────
 class InputError extends Error {}
+class ConflictError extends Error {}
 
 export const parseId = (v) => (/^\d{1,9}$/.test(String(v)) && Number(v) > 0 ? Number(v) : null);
 
@@ -253,6 +276,9 @@ export function parsePayout(body = {}) {
 }
 
 export function parseExpense(body = {}) {
+  if (body.category === COMMISSION_CATEGORY) {
+    throw new InputError('Commission expenses are created by recording a referral partner payout (Referrals page).');
+  }
   return {
     name: text(body, 'name', 200, { required: true }),
     category: oneOf(body, 'category', CATEGORIES, 'other'),
@@ -266,8 +292,71 @@ export function parseExpense(body = {}) {
   };
 }
 
+export function parsePartner(body = {}) {
+  const rate = money(body, 'commission_rate', { required: true });
+  if (rate > 100) throw new InputError('commission_rate must be between 0 and 100');
+  return {
+    name: text(body, 'name', 120, { required: true }),
+    contact_name: text(body, 'contact_name', 120),
+    commission_rate: rate,
+    min_payout: money(body, 'min_payout'),
+    payment_method: text(body, 'payment_method', 60),
+    status: oneOf(body, 'status', PARTNER_STATUS, 'active'),
+    notes: text(body, 'notes', 2000),
+  };
+}
+
+// Referral fields on an income form. `given: false` = leave the referral as it is.
+// partner_id null = no referral partner. commission_amount blank = calculate it.
+export function parseReferral(body = {}) {
+  if (!Object.hasOwn(body, 'referral_partner_id')) return { given: false };
+  const v = body.referral_partner_id;
+  let partnerId = null;
+  if (v !== null && v !== undefined && v !== '') {
+    partnerId = parseId(v);
+    if (!partnerId) throw new InputError('referral_partner_id is not valid');
+  }
+  const c = body.commission_amount;
+  const manual = partnerId && c !== undefined && c !== null && c !== '';
+  return {
+    given: true,
+    partnerId,
+    commissionAmount: manual ? money(body, 'commission_amount') : null,
+    notes: text(body, 'commission_notes', 2000),
+  };
+}
+
+export function parseReferralPayout(body = {}) {
+  const amount = money(body, 'amount', { required: true });
+  if (amount <= 0) throw new InputError('amount must be more than 0');
+  return {
+    amount,
+    date: date(body, 'date', { fallbackToday: true }),
+    payment_method: text(body, 'payment_method', 60),
+    notes: text(body, 'notes', 2000),
+  };
+}
+
 // ── Helpers ───────────────────────────────────────────────────────────────────
 const num = (v) => parseFloat(v || 0);
+const cents = (v) => Math.round(Number(v || 0) * 100);
+
+// Runs fn(client) in one transaction.
+async function withTx(fn) {
+  const client = await pool.connect();
+  try {
+    await client.query('BEGIN');
+    const out = await fn(client);
+    await client.query('COMMIT');
+    return out;
+  } catch (err) {
+    await client.query('ROLLBACK').catch(() => {});
+    throw err;
+  } finally {
+    client.release();
+  }
+}
+const reconcile = () => withTx((c) => reconcileReferrals(c));
 
 // Wraps a handler: DB check, table setup, input errors -> 400, everything else
 // -> a generic 500 (database messages are logged, never sent to the browser).
@@ -278,6 +367,8 @@ const handle = (what, fn) => async (req, res) => {
     await fn(req, res);
   } catch (err) {
     if (err instanceof InputError) return res.status(400).json({ message: err.message });
+    if (err instanceof ConflictError) return res.status(409).json({ message: err.message });
+    if (err.code === '23505') return res.status(409).json({ message: 'That already exists.' });
     if (err.code === '23503') return res.status(400).json({ message: 'That revenue source no longer exists.' });
     console.error(`Finance ${what} error:`, err.message);
     res.status(500).json({ message: 'Server error' });
@@ -318,7 +409,8 @@ async function assertHomeSource(sourceId) {
 }
 
 // Linked hubs (Cry808, ArtistHeat): background sync + on demand. Started by server.js.
-export const financeSync = createFinanceSync({ db: pool, prepare: () => ensureFinanceTables() });
+// After a sync changed rows, commissions on synced income are reconciled (refunds, deletes, edits).
+export const financeSync = createFinanceSync({ db: pool, prepare: () => ensureFinanceTables(), afterChange: () => reconcile() });
 
 // ── Summary ───────────────────────────────────────────────────────────────────
 // Every total includes the linked businesses unless ?business= narrows it.
@@ -327,7 +419,8 @@ const IN_BUSINESS = (col = 'business') => `($1::text IS NULL OR ${col} = $1::tex
 
 router.get('/summary', handle('summary', async (req, res) => {
   const biz = businessOf(req.query);
-  const [revRow, expRow, payoutProg, renewals, perBusiness] = await Promise.all([
+  await reconcile();
+  const [revRow, expRow, payoutProg, renewals, perBusiness, partners, owed] = await Promise.all([
     pool.query(`
       SELECT
         COALESCE(SUM(gross_amount),0) AS total_gross,
@@ -371,6 +464,12 @@ router.get('/summary', handle('summary', async (req, res) => {
           CASE WHEN category = '${ACQUISITION}' THEN amount ELSE 0 END
         FROM finance_expenses
       ) t GROUP BY business`),
+    // Referral partners (money owed). Cards always show the partner's whole picture.
+    pool.query(PARTNER_STATS_SQL()),
+    // Commissions still owed on this view's income -> "adjusted profit".
+    pool.query(`
+      SELECT COALESCE(SUM(amount),0) AS owed FROM finance_referral_commissions
+      WHERE status = 'pending' AND ${IN_BUSINESS('entry_business')}`, [biz]),
   ]);
   const byBiz = Object.fromEntries(perBusiness.rows.map((r) => [r.business, r]));
   const byBusiness = [...new Set([HOME_BUSINESS, ...financeSync.configured(), ...Object.keys(byBiz)])].map((key) => {
@@ -405,6 +504,11 @@ router.get('/summary', handle('summary', async (req, res) => {
     monthlyExpenses: monthlyExp,
     business: biz || 'all',
     byBusiness,
+    // Pending commissions are not an expense until paid; adjusted profit subtracts them.
+    // A recorded payout becomes an expense and leaves "owed" -> never counted twice.
+    referralOwed: num(owed.rows[0].owed),
+    adjustedProfit: round2(totalNet - totalExp - num(owed.rows[0].owed)),
+    referralPartners: partners.rows.map(partnerView),
     payoutProgressBySource: payoutProg.rows.map((p) => {
       const bal = num(p.pending_balance);
       const thr = num(p.payout_threshold);
@@ -524,6 +628,11 @@ router.get('/transactions', handle('transactions', async (req, res) => {
     if (!PAYMENT_STATUS.includes(q.payment_status)) throw new InputError('payment_status is not valid');
     add('payment_status = ?', q.payment_status);
   }
+  if (q.referral_partner_id) {
+    const id = parseId(q.referral_partner_id);
+    if (!id) throw new InputError('referral_partner_id is not valid');
+    add('referral_partner_id = ?', id);
+  }
   const biz = businessOf(q);
   if (biz) add('business = ?', biz);
   if (q.from) add('date >= ?::date', date(q, 'from'));
@@ -538,7 +647,9 @@ router.get('/transactions', handle('transactions', async (req, res) => {
   const { rows } = await pool.query(`
     SELECT id, kind, business, ${DATE_TEXT('date')}, source_id, source_name, description, title, client_name, vendor,
       category, billing_cycle, ${DATE_TEXT('renewal_date')}, gross_amount, fee_amount, net_amount, amount,
-      payment_status, payout_status, url, notes, created_at
+      payment_status, payout_status, url, notes, created_at,
+      referral_partner_id, referral_partner_name, commission_id, commission_amount, commission_rate,
+      commission_status, commission_manual, commission_review, referral_payout_id
     FROM (
       SELECT e.id, 'income' AS kind, e.business, e.date, e.source_id,
         COALESCE(s.name, 'Unknown') AS source_name,
@@ -547,20 +658,30 @@ router.get('/transactions', handle('transactions', async (req, res) => {
         NULL::varchar AS billing_cycle, NULL::date AS renewal_date,
         e.gross_amount::float AS gross_amount, e.fee_amount::float AS fee_amount,
         e.net_amount::float AS net_amount, e.net_amount::float AS amount,
-        e.payment_status, e.payout_status, e.url, e.notes, e.created_at
+        e.payment_status, e.payout_status, e.url, e.notes, e.created_at,
+        rc.partner_id AS referral_partner_id, rp.name AS referral_partner_name, rc.id AS commission_id,
+        rc.amount::float AS commission_amount, rc.commission_rate::float AS commission_rate,
+        rc.status AS commission_status, rc.manual_override AS commission_manual, rc.review_note AS commission_review,
+        NULL::int AS referral_payout_id
       FROM finance_entries e LEFT JOIN finance_sources s ON s.id = e.source_id
+      LEFT JOIN finance_referral_commissions rc ON rc.entry_id = e.id AND rc.status <> 'void'
+      LEFT JOIN finance_referral_partners rp ON rp.id = rc.partner_id
       UNION ALL
       SELECT p.id, 'payout', p.business, p.date, p.source_id, COALESCE(s.name, 'Unknown'), 'Payout received',
         NULL, NULL, NULL, NULL, NULL, NULL,
         NULL, NULL, p.amount::float, p.amount::float,
-        'paid', 'complete', NULL, p.notes, p.created_at
+        'paid', 'complete', NULL, p.notes, p.created_at,
+        NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL, NULL
       FROM finance_payouts p LEFT JOIN finance_sources s ON s.id = p.source_id
       UNION ALL
       SELECT x.id, 'expense', x.business, x.date, NULL, COALESCE(x.vendor, x.name), x.name,
         NULL, NULL, x.vendor, x.category, x.billing_cycle, x.renewal_date,
         NULL, NULL, x.amount::float, (x.amount * -1)::float,
-        x.payment_status, NULL, NULL, x.notes, x.created_at
+        x.payment_status, NULL, NULL, x.notes, x.created_at,
+        rpo.partner_id, rp2.name, NULL, NULL, NULL, NULL, NULL, NULL, rpo.id
       FROM finance_expenses x
+      LEFT JOIN finance_referral_payouts rpo ON rpo.expense_id = x.id
+      LEFT JOIN finance_referral_partners rp2 ON rp2.id = rpo.partner_id
     ) t
     ${where.length ? `WHERE ${where.join(' AND ')}` : ''}
     ORDER BY t.date DESC, t.created_at DESC, t.id DESC
@@ -640,35 +761,126 @@ router.get('/entries', handle('entries', async (req, res) => {
   res.json({ entries: rows, totals });
 }));
 
+// Sets (or removes) the referral partner of one income entry, inside `client`'s
+// transaction. Works for any entry, including copies synced from a linked hub:
+// the commission lives in its own table, so the sync never overwrites it.
+// Returns the live commission row, or null when there is none.
+async function setEntryReferral(client, entryId, ref) {
+  await reconcileReferrals(client); // fresh snapshots + takes the referrals lock
+  const { rows: [e] } = await client.query(
+    'SELECT id, business, date, gross_amount, payment_status FROM finance_entries WHERE id = $1 FOR UPDATE', [entryId]);
+  if (!e) return undefined;
+  const { rows: [cur] } = await client.query(
+    "SELECT * FROM finance_referral_commissions WHERE entry_id = $1 AND status <> 'void' FOR UPDATE", [entryId]);
+  const settledError = () => new ConflictError(
+    'The commission on this income was already paid out, so it can no longer be changed here. Undo that payout first (Referrals page) if it was a mistake.');
+
+  if (!ref.partnerId) {
+    if (!cur) return null;
+    if (cur.status === 'settled') throw settledError();
+    await client.query(
+      "UPDATE finance_referral_commissions SET status = 'void', void_reason = 'removed', updated_at = now() WHERE id = $1", [cur.id]);
+    return null;
+  }
+  if (cur?.status === 'settled') {
+    // Re-saving the form with the same partner (and amount) is fine; any change is not.
+    const unchanged = cur.partner_id === ref.partnerId
+      && (ref.commissionAmount === null || cents(ref.commissionAmount) === cents(cur.amount));
+    if (unchanged) return cur;
+    throw settledError();
+  }
+  if (e.payment_status === 'cancelled') throw new InputError('This income is cancelled or refunded, so no commission is owed on it.');
+  if (ref.commissionAmount !== null && ref.commissionAmount > num(e.gross_amount)) {
+    throw new InputError('The commission cannot be more than the gross amount of the income.');
+  }
+  const { rows: [partner] } = await client.query('SELECT * FROM finance_referral_partners WHERE id = $1', [ref.partnerId]);
+  if (!partner) throw new InputError('That referral partner no longer exists.');
+
+  if (cur && cur.partner_id === ref.partnerId) {
+    // Same partner: only the amount (manual adjustment or back to calculated) and notes.
+    const { rows } = await client.query(`
+      UPDATE finance_referral_commissions SET
+        manual_override = $2, amount = COALESCE($3, calculated_amount),
+        review_note = CASE WHEN $2 THEN NULL ELSE review_note END,
+        notes = COALESCE($4, notes), updated_at = now()
+      WHERE id = $1 RETURNING *`, [cur.id, ref.commissionAmount !== null, ref.commissionAmount, ref.notes]);
+    return rows[0];
+  }
+  if (partner.status !== 'active') throw new InputError(`${partner.name} is inactive. Make the partner active first.`);
+  if (cur) {
+    await client.query(
+      "UPDATE finance_referral_commissions SET status = 'void', void_reason = 'reassigned', updated_at = now() WHERE id = $1", [cur.id]);
+  }
+  // The partner's CURRENT rate is copied onto the commission; later rate changes never touch it.
+  const { rows } = await client.query(`
+    INSERT INTO finance_referral_commissions
+      (partner_id, entry_id, entry_business, entry_date, entry_label, gross_amount, commission_rate,
+       calculated_amount, amount, manual_override, notes)
+    SELECT p.id, e.id, e.business, e.date, NULLIF(concat_ws(' · ', NULLIF(e.title, ''), NULLIF(e.client_name, '')), ''),
+      e.gross_amount, p.commission_rate, ROUND(e.gross_amount * p.commission_rate / 100, 2),
+      COALESCE($3, ROUND(e.gross_amount * p.commission_rate / 100, 2)), $3 IS NOT NULL, $4
+    FROM finance_entries e, finance_referral_partners p
+    WHERE e.id = $1 AND p.id = $2
+    RETURNING *`, [entryId, ref.partnerId, ref.commissionAmount, ref.notes]);
+  return rows[0];
+}
+
 router.post('/entries', handle('create entry', async (req, res) => {
   const d = parseEntry(req.body);
+  const ref = parseReferral(req.body);
   await assertHomeSource(d.source_id);
-  const { rows } = await pool.query(
-    `INSERT INTO finance_entries (${ENTRY_COLS.join(', ')})
-     VALUES (${ENTRY_COLS.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`,
-    ENTRY_COLS.map((k) => d[k]));
-  res.status(201).json({ entry: rows[0] });
+  const out = await withTx(async (client) => {
+    const { rows } = await client.query(
+      `INSERT INTO finance_entries (${ENTRY_COLS.join(', ')})
+       VALUES (${ENTRY_COLS.map((_, i) => `$${i + 1}`).join(', ')}) RETURNING *`,
+      ENTRY_COLS.map((k) => d[k]));
+    const commission = ref.given && ref.partnerId ? await setEntryReferral(client, rows[0].id, ref) : null;
+    return { entry: rows[0], commission };
+  });
+  res.status(201).json(out);
 }));
 
 router.put('/entries/:id', handle('update entry', async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return notFound(res);
   const d = parseEntry(req.body);
+  const ref = parseReferral(req.body);
   await assertHomeSource(d.source_id);
-  const { rows } = await pool.query(
-    `UPDATE finance_entries SET ${ENTRY_COLS.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = now()
-     WHERE id = $${ENTRY_COLS.length + 1} AND business = '${HOME_BUSINESS}' RETURNING *`,
-    [...ENTRY_COLS.map((k) => d[k]), id]);
-  if (!rows.length) return notFoundOrLinked(res, 'finance_entries', id);
-  res.json({ entry: rows[0] });
+  const out = await withTx(async (client) => {
+    const { rows } = await client.query(
+      `UPDATE finance_entries SET ${ENTRY_COLS.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = now()
+       WHERE id = $${ENTRY_COLS.length + 1} AND business = '${HOME_BUSINESS}' RETURNING *`,
+      [...ENTRY_COLS.map((k) => d[k]), id]);
+    if (!rows.length) return null;
+    // An edit (amount, refund = cancelled) flows into its commission; settled ones get a review note.
+    await reconcileReferrals(client);
+    const commission = ref.given ? await setEntryReferral(client, id, ref) : undefined;
+    return { entry: rows[0], ...(commission !== undefined ? { commission } : {}) };
+  });
+  if (!out) return notFoundOrLinked(res, 'finance_entries', id);
+  res.json(out);
 }));
 
 router.delete('/entries/:id', handle('delete entry', async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return notFound(res);
-  const { rowCount } = await pool.query(`DELETE FROM finance_entries WHERE id = $1 AND business = '${HOME_BUSINESS}'`, [id]);
+  const rowCount = await withTx(async (client) => {
+    const r = await client.query(`DELETE FROM finance_entries WHERE id = $1 AND business = '${HOME_BUSINESS}'`, [id]);
+    if (r.rowCount) await reconcileReferrals(client); // pending commission -> void; settled -> review note
+    return r.rowCount;
+  });
   if (!rowCount) return notFoundOrLinked(res, 'finance_entries', id);
   res.json({ ok: true });
+}));
+
+// Referral partner of ANY income entry (PluggPress's own or a synced copy).
+router.put('/entries/:id/referral', handle('set referral', async (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return notFound(res);
+  const ref = parseReferral({ referral_partner_id: null, ...req.body });
+  const commission = await withTx((client) => setEntryReferral(client, id, ref));
+  if (commission === undefined) return notFound(res);
+  res.json({ commission });
 }));
 
 // ── Payouts ───────────────────────────────────────────────────────────────────
@@ -739,9 +951,20 @@ router.post('/expenses', handle('create expense', async (req, res) => {
   res.status(201).json({ expense: rows[0] });
 }));
 
+// The expense created by a referral payout can only go away by undoing that payout,
+// so a payout and its expense can never disagree (no double counting).
+async function assertNotReferralPayout(id) {
+  const { rows } = await pool.query(
+    `SELECT p.name FROM finance_referral_payouts x JOIN finance_referral_partners p ON p.id = x.partner_id WHERE x.expense_id = $1`, [id]);
+  if (rows.length) {
+    throw new ConflictError(`This expense was created by a referral payout to ${rows[0].name}. Undo the payout on the Referrals page instead.`);
+  }
+}
+
 router.put('/expenses/:id', handle('update expense', async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return notFound(res);
+  await assertNotReferralPayout(id);
   const d = parseExpense(req.body);
   const { rows } = await pool.query(
     `UPDATE finance_expenses SET ${EXPENSE_COLS.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = now()
@@ -754,8 +977,162 @@ router.put('/expenses/:id', handle('update expense', async (req, res) => {
 router.delete('/expenses/:id', handle('delete expense', async (req, res) => {
   const id = parseId(req.params.id);
   if (!id) return notFound(res);
+  await assertNotReferralPayout(id);
   const { rowCount } = await pool.query(`DELETE FROM finance_expenses WHERE id = $1 AND business = '${HOME_BUSINESS}'`, [id]);
   if (!rowCount) return notFoundOrLinked(res, 'finance_expenses', id);
+  res.json({ ok: true });
+}));
+
+// ── Referral partners ─────────────────────────────────────────────────────────
+const PARTNER_COLS = ['name', 'contact_name', 'commission_rate', 'min_payout', 'payment_method', 'status', 'notes'];
+
+async function partnerById(id, db = pool) {
+  const { rows } = await db.query(PARTNER_STATS_SQL('p.id = $1'), [id]);
+  return rows[0] ? partnerView(rows[0]) : null;
+}
+
+router.get('/referral-partners', handle('referral partners', async (req, res) => {
+  await reconcile();
+  const { rows } = await pool.query(PARTNER_STATS_SQL());
+  res.json({ partners: rows.map(partnerView) });
+}));
+
+router.post('/referral-partners', handle('create referral partner', async (req, res) => {
+  const d = parsePartner(req.body);
+  const { rows } = await pool.query(
+    `INSERT INTO finance_referral_partners (${PARTNER_COLS.join(', ')}) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING id`,
+    PARTNER_COLS.map((k) => d[k]));
+  res.status(201).json({ partner: await partnerById(rows[0].id) });
+}));
+
+// A rate change applies to NEW commissions only (each commission keeps its own rate).
+router.put('/referral-partners/:id', handle('update referral partner', async (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return notFound(res);
+  const d = parsePartner(req.body);
+  const { rowCount } = await pool.query(
+    `UPDATE finance_referral_partners SET ${PARTNER_COLS.map((k, i) => `${k} = $${i + 1}`).join(', ')}, updated_at = now()
+     WHERE id = $${PARTNER_COLS.length + 1}`,
+    [...PARTNER_COLS.map((k) => d[k]), id]);
+  if (!rowCount) return notFound(res);
+  res.json({ partner: await partnerById(id) });
+}));
+
+// Only a partner with no history can be deleted; otherwise mark it inactive.
+router.delete('/referral-partners/:id', handle('delete referral partner', async (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return notFound(res);
+  const { rows: [use] } = await pool.query(`
+    SELECT (SELECT COUNT(*) FROM finance_referral_commissions WHERE partner_id = $1)::int
+         + (SELECT COUNT(*) FROM finance_referral_payouts WHERE partner_id = $1)::int AS n`, [id]);
+  if (use.n > 0) throw new ConflictError('This partner has commission or payout history, so it is kept. Set it to inactive instead.');
+  const { rowCount } = await pool.query('DELETE FROM finance_referral_partners WHERE id = $1', [id]);
+  if (!rowCount) return notFound(res);
+  res.json({ ok: true });
+}));
+
+// One partner with its full commission and payout history (void rows included, for the audit trail).
+router.get('/referral-partners/:id', handle('referral partner', async (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return notFound(res);
+  await reconcile();
+  const partner = await partnerById(id);
+  if (!partner) return notFound(res);
+  const [commissions, payouts] = await Promise.all([
+    pool.query(`
+      SELECT c.id, c.entry_id, c.entry_business, ${DATE_TEXT('c.entry_date', 'entry_date')}, c.entry_label,
+        c.gross_amount::float AS gross_amount, c.commission_rate::float AS commission_rate,
+        c.calculated_amount::float AS calculated_amount, c.amount::float AS amount, c.manual_override,
+        c.status, c.void_reason, c.review_note, c.payout_id, c.notes, c.created_at, c.updated_at,
+        e.fee_amount::float AS fee_amount, e.net_amount::float AS net_amount, e.payment_status,
+        s.name AS source_name
+      FROM finance_referral_commissions c
+      LEFT JOIN finance_entries e ON e.id = c.entry_id
+      LEFT JOIN finance_sources s ON s.id = e.source_id
+      WHERE c.partner_id = $1
+      ORDER BY c.entry_date DESC, c.id DESC`, [id]),
+    pool.query(`
+      SELECT x.id, x.amount::float AS amount, ${DATE_TEXT('x.date', 'date')}, x.payment_method, x.notes, x.expense_id, x.created_at,
+        (SELECT COUNT(*) FROM finance_referral_commissions c WHERE c.payout_id = x.id)::int AS commission_count
+      FROM finance_referral_payouts x WHERE x.partner_id = $1
+      ORDER BY x.date DESC, x.id DESC`, [id]),
+  ]);
+  res.json({ partner, commissions: commissions.rows, payouts: payouts.rows });
+}));
+
+// Record a manual payout (no money is sent from here). Settles EVERY pending
+// commission of the partner and creates one linked 'commission' expense, all in
+// one transaction. `amount` must equal what is owed right now: a double submit
+// or a stale page gets 409 instead of a second payout.
+router.post('/referral-partners/:id/payouts', handle('referral payout', async (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return notFound(res);
+  const d = parseReferralPayout(req.body);
+  const out = await withTx(async (client) => {
+    await reconcileReferrals(client); // also takes the referrals lock -> payouts are serialised
+    const { rows: [partner] } = await client.query('SELECT * FROM finance_referral_partners WHERE id = $1 FOR UPDATE', [id]);
+    if (!partner) return null;
+    const { rows: pending } = await client.query(
+      "SELECT id, amount FROM finance_referral_commissions WHERE partner_id = $1 AND status = 'pending' ORDER BY id FOR UPDATE", [id]);
+    const owedCents = pending.reduce((sum, c) => sum + cents(c.amount), 0);
+    if (owedCents <= 0) throw new ConflictError(`Nothing is owed to ${partner.name} right now.`);
+    if (owedCents < cents(partner.min_payout)) {
+      throw new InputError(`${partner.name} is owed $${(owedCents / 100).toFixed(2)}, below the $${num(partner.min_payout).toFixed(2)} minimum payout.`);
+    }
+    if (cents(d.amount) !== owedCents) {
+      throw new ConflictError(`${partner.name} is owed $${(owedCents / 100).toFixed(2)} right now, not $${d.amount.toFixed(2)}. Reload the page and try again.`);
+    }
+    const method = d.payment_method || partner.payment_method;
+    const { rows: [expense] } = await client.query(`
+      INSERT INTO finance_expenses (name, category, amount, billing_cycle, vendor, date, payment_status, notes)
+      VALUES ($1, '${COMMISSION_CATEGORY}', $2, 'one_time', $3, $4, 'paid', $5) RETURNING *`,
+      [`Referral commission payout: ${partner.name}`, d.amount, partner.name, d.date,
+       [`${pending.length} commission${pending.length === 1 ? '' : 's'}`, method && `paid by ${method}`, d.notes].filter(Boolean).join(' · ')]);
+    const { rows: [payout] } = await client.query(`
+      INSERT INTO finance_referral_payouts (partner_id, amount, date, payment_method, notes, expense_id)
+      VALUES ($1, $2, $3, $4, $5, $6) RETURNING *`, [id, d.amount, d.date, method, d.notes, expense.id]);
+    await client.query(`
+      UPDATE finance_referral_commissions SET status = 'settled', payout_id = $1, updated_at = now()
+      WHERE id = ANY($2::int[])`, [payout.id, pending.map((c) => c.id)]);
+    return { payout, expense, settled: pending.length };
+  });
+  if (!out) return notFound(res);
+  res.status(201).json({ ...out, partner: await partnerById(id) });
+}));
+
+// Undo a payout recorded by mistake: its commissions are owed again and its expense goes away.
+router.delete('/referral-payouts/:id', handle('undo referral payout', async (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return notFound(res);
+  const out = await withTx(async (client) => {
+    await client.query("SELECT pg_advisory_xact_lock(hashtext('pluggpress_referrals'))");
+    const { rows: [payout] } = await client.query('SELECT * FROM finance_referral_payouts WHERE id = $1 FOR UPDATE', [id]);
+    if (!payout) return null;
+    await client.query(`
+      UPDATE finance_referral_commissions SET status = 'pending', payout_id = NULL, review_note = NULL, review_ack = NULL, updated_at = now()
+      WHERE payout_id = $1`, [id]);
+    await client.query('DELETE FROM finance_referral_payouts WHERE id = $1', [id]);
+    if (payout.expense_id) await client.query('DELETE FROM finance_expenses WHERE id = $1', [payout.expense_id]);
+    await reconcileReferrals(client); // income refunded/deleted meanwhile -> those commissions go void
+    return payout;
+  });
+  if (!out) return notFound(res);
+  res.json({ ok: true, partner: await partnerById(out.partner_id) });
+}));
+
+// Clear a review note once checked (kept in the commission's notes).
+router.post('/referral-commissions/:id/reviewed', handle('review commission', async (req, res) => {
+  const id = parseId(req.params.id);
+  if (!id) return notFound(res);
+  const { rows } = await pool.query(`
+    UPDATE finance_referral_commissions c SET
+      notes = concat_ws(E'\\n', c.notes, 'Reviewed ' || to_char(now(), 'YYYY-MM-DD') || ': ' || c.review_note),
+      review_ack = CASE WHEN c.status = 'settled'
+        THEN (SELECT ${SETTLED_STATE_SQL('e')} FROM (SELECT 1) one LEFT JOIN finance_entries e ON e.id = c.entry_id)
+        ELSE c.review_ack END,
+      review_note = NULL, updated_at = now()
+    WHERE c.id = $1 AND c.review_note IS NOT NULL RETURNING c.id`, [id]);
+  if (!rows.length) return notFound(res);
   res.json({ ok: true });
 }));
 

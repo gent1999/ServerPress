@@ -225,7 +225,7 @@ export async function fetchFeed(link, env = process.env, fetchImpl = fetch) {
 }
 
 // ── Scheduler + status ────────────────────────────────────────────────────────
-export function createFinanceSync({ db, env = process.env, fetchImpl = fetch, links = LINKS, log = console, prepare } = {}) {
+export function createFinanceSync({ db, env = process.env, fetchImpl = fetch, links = LINKS, log = console, prepare, afterChange } = {}) {
   const configured = links.filter((l) => env[l.urlEnv] && (env[l.tokenEnv] || '').length >= 32);
   const state = Object.fromEntries(links.map((l) => [l.key, {
     key: l.key, label: l.label, configured: configured.includes(l),
@@ -242,6 +242,7 @@ export function createFinanceSync({ db, env = process.env, fetchImpl = fetch, li
       log.error?.(`[finance-sync] tables not ready: ${err.message}`);
       return;
     }
+    let changed = false;
     for (const link of configured) {
       const s = state[link.key];
       s.lastAttemptAt = new Date().toISOString();
@@ -253,11 +254,19 @@ export function createFinanceSync({ db, env = process.env, fetchImpl = fetch, li
         s.lastError = null;
         if (s.lastResult.added_or_updated || s.lastResult.removed) {
           log.log?.(`[finance-sync] ${link.key}: ${s.lastResult.added_or_updated} added/updated, ${s.lastResult.removed} removed`);
+          changed = true;
         }
       } catch (err) {
         const msg = err instanceof FeedError ? err.message : `${link.label} sync failed`;
         if (s.lastError !== msg) log.error?.(`[finance-sync] ${link.key}: ${err instanceof FeedError ? err.message : err.message}`);
         s.lastError = msg;
+      }
+    }
+    if (changed && afterChange) {
+      try {
+        await afterChange();
+      } catch (err) {
+        log.error?.(`[finance-sync] after-sync step failed: ${err.message}`);
       }
     }
   }
