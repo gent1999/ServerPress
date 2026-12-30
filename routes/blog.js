@@ -11,6 +11,12 @@ import auth from '../middleware/auth.js';
 
 const router = express.Router();
 
+// Blog categories (one per post, optional). Slugs are stored; labels live in the site.
+export const BLOG_CATEGORIES = ['artist-features', 'music-promotion', 'genius-lyrics', 'artist-guides'];
+// Additive and idempotent: a nullable column, so existing rows are untouched.
+export const CATEGORY_DDL = `ALTER TABLE blog_posts ADD COLUMN IF NOT EXISTS category VARCHAR(40)
+      CHECK (category IN (${BLOG_CATEGORIES.map((c) => `'${c}'`).join(', ')}));`;
+
 let tableReady = false;
 export async function ensureBlogTable(db = pool) {
   if (tableReady || !db) return;
@@ -38,13 +44,14 @@ export async function ensureBlogTable(db = pool) {
     );
     CREATE INDEX IF NOT EXISTS blog_posts_published_idx ON blog_posts (status, published_at DESC);
   `);
+  await db.query(CATEGORY_DDL);
   tableReady = true;
 }
 
 const LIST_COLUMNS = `id, slug, title, excerpt, cover_image_url, cover_image_alt, author_name,
-  is_guest_post, tags, published_at, updated_at`;
+  is_guest_post, tags, category, published_at, updated_at`;
 const FULL_COLUMNS = `id, slug, title, excerpt, content, cover_image_url, cover_image_alt, author_name,
-  author_url, is_guest_post, sponsored_links, tags, seo_title, seo_description, canonical_url,
+  author_url, is_guest_post, sponsored_links, tags, category, seo_title, seo_description, canonical_url,
   status, published_at, created_at, updated_at`;
 
 export function slugify(text) {
@@ -114,6 +121,8 @@ export function parsePostInput(body = {}, { partial = false } = {}) {
       data.tags = [...new Set(list.map((t) => String(t).trim()).filter(Boolean))].slice(0, 20);
       if (data.tags.some((t) => t.length > 50)) throw new Error('tags must be 50 characters or less');
     }
+    text('category', 40);
+    if (data.category && !BLOG_CATEGORIES.includes(data.category)) throw new Error('category is not a known blog category');
     if (body.status !== undefined) {
       if (!['draft', 'published'].includes(body.status)) throw new Error('status must be draft or published');
       data.status = body.status;

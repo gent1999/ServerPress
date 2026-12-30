@@ -5,7 +5,7 @@ import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
 
 const TEST_DB = process.env.TEST_DATABASE_URL;
-const { slugify, parsePostInput } = await import('../routes/blog.js');
+const { slugify, parsePostInput, CATEGORY_DDL } = await import('../routes/blog.js');
 
 describe('slugify / parsePostInput', () => {
   test('slugify', () => {
@@ -31,6 +31,14 @@ describe('slugify / parsePostInput', () => {
     assert.match(parsePostInput({ is_guest_post: 'yes' }, { partial: true }).error, /true or false/);
     assert.match(parsePostInput({ title: '' }, { partial: true }).error, /title is required/);
   });
+  test('category: one of the four, or cleared', () => {
+    assert.equal(parsePostInput({ category: 'genius-lyrics' }, { partial: true }).data.category, 'genius-lyrics');
+    assert.equal(parsePostInput({ category: '' }, { partial: true }).data.category, null);
+    assert.equal(parsePostInput({ category: null }, { partial: true }).data.category, null);
+    assert.equal('category' in parsePostInput({ title: 'x' }, { partial: true }).data, false, 'untouched when absent');
+    assert.match(parsePostInput({ category: 'playlists' }, { partial: true }).error, /category/);
+    assert.match(CATEGORY_DDL, /ADD COLUMN IF NOT EXISTS category/);
+  });
 });
 
 describe('blog routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'TEST_DATABASE_URL not set' }, () => {
@@ -41,7 +49,13 @@ describe('blog routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'TEST
     const p = new pg.Pool({ connectionString: TEST_DB, ssl: false });
     await p.query(`DROP TABLE IF EXISTS blog_posts; DROP TABLE IF EXISTS leads; DROP TABLE IF EXISTS admins;
       CREATE TABLE admins (id SERIAL PRIMARY KEY, username VARCHAR(255) UNIQUE NOT NULL, email VARCHAR(255) UNIQUE NOT NULL,
-                           password VARCHAR(255) NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP)`);
+                           password VARCHAR(255) NOT NULL, created_at TIMESTAMP DEFAULT CURRENT_TIMESTAMP);
+      CREATE TABLE blog_posts (id SERIAL PRIMARY KEY, slug VARCHAR(200) NOT NULL UNIQUE, title VARCHAR(300) NOT NULL, excerpt TEXT,
+        content TEXT NOT NULL DEFAULT '', cover_image_url TEXT, cover_image_alt VARCHAR(300), author_name VARCHAR(150) NOT NULL DEFAULT 'PluggPress',
+        author_url TEXT, is_guest_post BOOLEAN NOT NULL DEFAULT false, sponsored_links BOOLEAN NOT NULL DEFAULT false, tags TEXT[] NOT NULL DEFAULT '{}',
+        seo_title VARCHAR(300), seo_description TEXT, canonical_url TEXT,
+        status VARCHAR(20) NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published')), published_at TIMESTAMPTZ,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(), updated_at TIMESTAMPTZ NOT NULL DEFAULT now())`);
     await p.end();
     const port = 18000 + Math.floor(Math.random() * 2000);
     child = spawn(process.execPath, ['server.js'], { cwd: new URL('..', import.meta.url),
@@ -101,6 +115,18 @@ describe('blog routes against a throwaway PostgreSQL', { skip: !TEST_DB && 'TEST
     assert.equal(again.post.published_at, back.post.published_at, 're-publishing keeps the original date');
     assert.equal((await req(`/api/blog/admin/posts/${draftId}`, { method: 'PUT', token, body: { slug: 'how-to-pitch-your-song' } })).status, 409);
     assert.equal((await req('/api/blog/admin/posts/99999', { method: 'PUT', token, body: { title: 'x' } })).status, 404);
+  });
+  test('category: set, listed publicly, cleared; unknown rejected; pre-category table upgraded', async () => {
+    const set = await req(`/api/blog/admin/posts/${pubId}`, { method: 'PUT', token, body: { category: 'music-promotion' } });
+    assert.equal(set.status, 200, out); const sj = (await set.json()).post;
+    assert.equal(sj.category, 'music-promotion'); assert.equal(sj.slug, 'how-to-pitch-your-song'); assert.deepEqual(sj.tags, ['Promo']);
+    assert.equal((await (await req('/api/blog')).json()).posts.find((p) => p.slug === 'how-to-pitch-your-song').category, 'music-promotion');
+    assert.equal((await (await req('/api/blog/how-to-pitch-your-song')).json()).post.category, 'music-promotion');
+    assert.equal((await req(`/api/blog/admin/posts/${pubId}`, { method: 'PUT', token, body: { category: 'playlists' } })).status, 400);
+    const keep = await (await req(`/api/blog/admin/posts/${pubId}`, { method: 'PUT', token, body: { title: 'How to Pitch Your Song' } })).json();
+    assert.equal(keep.post.category, 'music-promotion', 'saving without category keeps it');
+    const clr = await (await req(`/api/blog/admin/posts/${pubId}`, { method: 'PUT', token, body: { category: '' } })).json();
+    assert.equal(clr.post.category, null);
   });
   test('a long article (100k characters) is accepted', async () => {
     const r = await req(`/api/blog/admin/posts/${draftId}`, { method: 'PUT', token, body: { content: 'word '.repeat(20_000) } });
